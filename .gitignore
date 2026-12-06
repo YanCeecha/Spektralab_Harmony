@@ -18,3 +18,5 @@
 **/build-script-cache
 /tools/
 /entry/src/main/resources/rawfile/engine_resources/
+/.sign/
+*.dmp

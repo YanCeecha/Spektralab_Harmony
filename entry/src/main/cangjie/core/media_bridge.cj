@@ -69,7 +69,7 @@ public class MediaBridge {
         }
         try {
             let opts = InitializationOptions(
-                Size(Int32(width), Int32(height)),
+                Size(Int32(height), Int32(width)),
                 alphaType: AlphaType.Opaque,
                 editable: false,
                 pixelFormat: PixelMapFormat.Rgba8888,

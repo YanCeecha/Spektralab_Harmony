@@ -560,109 +560,120 @@ class EntryView {
                 }
             }
 
-            // Top-left telemetry HUD
+            // Clean 4-corner HUD overlay spanning the darkroom canvas without obstructing the center photo
             Column {
+                // Top HUD row: Left = telemetry badge, Right = active rendering pill
                 Row {
-                    Text(if (this.showBefore) { "原图 BEFORE" } else { this.renderBadge })
-                        .fontSize(10)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(Color(DarkroomTheme.BG_ROOT))
-                        .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.TEXT_PRIMARY } else { DarkroomTheme.ACCENT }))
-                        .borderRadius(4)
-                        .padding(left: 6, right: 6, top: 2, bottom: 2)
+                    Column {
+                        Row {
+                            Text(if (this.showBefore) { "原图 BEFORE" } else { this.renderBadge })
+                                .fontSize(10)
+                                .fontWeight(FontWeight.Bold)
+                                .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.TEXT_PRIMARY } else { DarkroomTheme.ACCENT }))
+                                .borderRadius(4)
+                                .padding(left: 6, right: 6, top: 2, bottom: 2)
 
-                    Text(" ${this.filmStockName} · ${this.renderElapsedText}")
-                        .fontSize(11)
-                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                        .margin(left: 4)
-                }
-                .padding(left: 8, right: 10, top: 5, bottom: 5)
-                .backgroundColor(Color(0xB8101216))
-                .borderRadius(8)
-
-                if (!this.imageSizeText.isEmpty()) {
-                    Text(this.imageSizeText)
-                        .fontSize(10)
-                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
-                        .margin(top: 4, left: 4)
-                }
-            }
-            .alignItems(HorizontalAlign.Start)
-            .position(x: 10, y: 10)
-
-            // Bottom-left compact 32-bar luminance histogram
-            if (this.showHistogram && this.hasDisplayImage) {
-                Row {
-                    ForEach(this.histogramBins, itemGenerator: { bin: UInt32, idx: Int64 =>
-                        if (idx % 2 == 0) {
-                            Column {}
-                                .width(3)
-                                .height(Int64(bin * 36 / 1000 + 2))
-                                .backgroundColor(Color(0xCCE59A3C))
-                                .margin(right: 1)
+                            Text(" ${this.filmStockName} · ${this.renderElapsedText}")
+                                .fontSize(11)
+                                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                                .margin(left: 4)
                         }
-                    }, keyGenerator: { _: UInt32, idx: Int64 => "${idx}" })
+                        .padding(left: 8, right: 10, top: 5, bottom: 5)
+                        .backgroundColor(Color(0xC8101216))
+                        .borderRadius(8)
+
+                        if (!this.imageSizeText.isEmpty()) {
+                            Text(this.imageSizeText)
+                                .fontSize(10)
+                                .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                                .margin(top: 4, left: 4)
+                        }
+                    }
+                    .alignItems(HorizontalAlign.Start)
+
+                    if (this.isRendering) {
+                        Row {
+                            LoadingProgress()
+                                .width(15)
+                                .height(15)
+                                .color(Color(DarkroomTheme.ACCENT))
+                            Text("光谱计算中")
+                                .fontSize(11)
+                                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                                .margin(left: 6)
+                        }
+                        .padding(left: 10, right: 10, top: 5, bottom: 5)
+                        .backgroundColor(Color(0xD814171D))
+                        .borderRadius(12)
+                    }
                 }
-                .height(42)
-                .padding(left: 6, right: 6, top: 4, bottom: 2)
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .alignItems(VerticalAlign.Top)
+
+                // Bottom HUD row: Left = 32-bar luminance histogram, Right = Hold Before/After & Zoom
+                Row {
+                    if (this.showHistogram && this.hasDisplayImage) {
+                        Row {
+                            ForEach(this.histogramBins, itemGenerator: { bin: UInt32, idx: Int64 =>
+                                if (idx % 2 == 0) {
+                                    Column {}
+                                        .width(3)
+                                        .height(Int64(bin * 32 / 1000 + 2))
+                                        .backgroundColor(Color(0xD8E59A3C))
+                                        .margin(right: 1)
+                                }
+                            }, keyGenerator: { _: UInt32, idx: Int64 => "${idx}" })
+                        }
+                        .height(38)
+                        .padding(left: 6, right: 6, top: 3, bottom: 2)
+                        .alignItems(VerticalAlign.Bottom)
+                        .backgroundColor(Color(0xC00D0E12))
+                        .borderRadius(6)
+                    } else {
+                        Row {}
+                    }
+
+                    Row {
+                        Button(if (this.showBefore) { "原图" } else { "按住对比" })
+                            .fontSize(11)
+                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.ACCENT } else { 0xD81D212B }))
+                            .borderRadius(14)
+                            .height(28)
+                            .padding(left: 10, right: 10)
+                            .onTouch({ evt: TouchEvent =>
+                                match (evt.eventType) {
+                                    case TouchType.Down => this.setBeforeOverlay(true)
+                                    case TouchType.Up => this.setBeforeOverlay(false)
+                                    case TouchType.Cancel => this.setBeforeOverlay(false)
+                                    case _ => ()
+                                }
+                            })
+
+                        Button("${formatFixed1(Float64(this.zoomScale))}×")
+                            .fontSize(11)
+                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            .backgroundColor(Color(0xD81D212B))
+                            .borderRadius(14)
+                            .height(28)
+                            .padding(left: 10, right: 10)
+                            .margin(left: 6)
+                            .onClick({ _ => this.cycleZoom() })
+                    }
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
                 .alignItems(VerticalAlign.Bottom)
-                .backgroundColor(Color(0xAA0D0E12))
-                .borderRadius(6)
-                .position(x: 10, y: 100.percent)
-                .margin(top: -52)
             }
-
-            // Top-right rendering indicator
-            if (this.isRendering) {
-                Row {
-                    LoadingProgress()
-                        .width(16)
-                        .height(16)
-                        .color(Color(DarkroomTheme.ACCENT))
-                    Text("光谱计算中")
-                        .fontSize(11)
-                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                        .margin(left: 6)
-                }
-                .padding(left: 10, right: 10, top: 5, bottom: 5)
-                .backgroundColor(Color(0xCC14171D))
-                .borderRadius(12)
-                .position(x: 100.percent, y: 10)
-                .margin(left: -108)
-            }
-
-            // Bottom-right quick canvas actions: Hold Before/After & Zoom
-            Row {
-                Button(if (this.showBefore) { "原图" } else { "按住对比" })
-                    .fontSize(11)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                    .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.ACCENT } else { 0xCC1D212B }))
-                    .borderRadius(14)
-                    .height(28)
-                    .padding(left: 10, right: 10)
-                    .onTouch({ evt: TouchEvent =>
-                        match (evt.eventType) {
-                            case TouchType.Down => this.setBeforeOverlay(true)
-                            case TouchType.Up => this.setBeforeOverlay(false)
-                            case TouchType.Cancel => this.setBeforeOverlay(false)
-                            case _ => ()
-                        }
-                    })
-
-                Button("${formatFixed1(Float64(this.zoomScale))}×")
-                    .fontSize(11)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                    .backgroundColor(Color(0xCC1D212B))
-                    .borderRadius(14)
-                    .height(28)
-                    .padding(left: 10, right: 10)
-                    .margin(left: 6)
-                    .onClick({ _ => this.cycleZoom() })
-            }
-            .position(x: 100.percent, y: 100.percent)
-            .margin(left: -146, top: -38)
+            .width(100.percent)
+            .height(100.percent)
+            .padding(10)
+            .justifyContent(FlexAlign.SpaceBetween)
         }
         .width(100.percent)
+        .height(100.percent)
         .backgroundColor(Color(DarkroomTheme.BG_CANVAS))
         .clip(true)
     }

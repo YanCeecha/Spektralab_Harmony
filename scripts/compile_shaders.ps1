@@ -90,13 +90,33 @@ Write-Host "Found $($kernels.Count) Vulkan compute kernels." -ForegroundColor Cy
 New-Item -ItemType Directory -Force -Path $RawfileOutDir | Out-Null
 New-Item -ItemType Directory -Force -Path $SpirvOutDir | Out-Null
 
+function Copy-ResourceFile {
+    param([string]$Src, [string]$Dst)
+    $dstDir = Split-Path -Parent $Dst
+    if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+    $ext = [System.IO.Path]::GetExtension($Src).ToLowerInvariant()
+    if ($ext -in @(".json", ".txt", ".md")) {
+        # Preserve exact upstream LF line endings (required by minilab/index.json profile hashes on Windows)
+        $rawBytes = [System.IO.File]::ReadAllBytes($Src)
+        $ms = New-Object System.IO.MemoryStream($rawBytes.Length)
+        for ($i = 0; $i -lt $rawBytes.Length; $i++) {
+            if ($rawBytes[$i] -eq 13 -and ($i + 1) -lt $rawBytes.Length -and $rawBytes[$i + 1] -eq 10) {
+                continue
+            }
+            $ms.WriteByte($rawBytes[$i])
+        }
+        [System.IO.File]::WriteAllBytes($Dst, $ms.ToArray())
+        $ms.Dispose()
+    } else {
+        Copy-Item -Path $Src -Destination $Dst -Force
+    }
+}
+
 # Copy upstream engine/resources tree
 Get-ChildItem -Path $UpstreamResDir -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($UpstreamResDir.Length + 1)
     $dst = Join-Path $RawfileOutDir $rel
-    $dstDir = Split-Path -Parent $dst
-    if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
-    Copy-Item -Path $_.FullName -Destination $dst -Force
+    Copy-ResourceFile -Src $_.FullName -Dst $dst
 }
 
 # Overlay SpektraLab product profiles (B&W, CineStill 800T, Portra NC/VC, Fujifilm/Kodak/Ilford)
@@ -108,18 +128,18 @@ if (Test-Path $UpstreamProductDir) {
     if (Test-Path $prodProfiles) {
         New-Item -ItemType Directory -Force -Path $outProfiles | Out-Null
         Get-ChildItem -Path $prodProfiles -Filter "*.json" -File | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination (Join-Path $outProfiles $_.Name) -Force
+            Copy-ResourceFile -Src $_.FullName -Dst (Join-Path $outProfiles $_.Name)
         }
     }
     foreach ($extra in @("neutral_print_filters_colour.json", "paper_grades.json")) {
         $srcExtra = Join-Path $UpstreamProductDir $extra
         if (Test-Path $srcExtra) {
-            Copy-Item -Path $srcExtra -Destination (Join-Path $RawfileOutDir $extra) -Force
+            Copy-ResourceFile -Src $srcExtra -Dst (Join-Path $RawfileOutDir $extra)
         }
     }
     $prodNotice = Join-Path $UpstreamProductDir "NOTICE.md"
     if (Test-Path $prodNotice) {
-        Copy-Item -Path $prodNotice -Destination (Join-Path $RawfileOutDir "licenses\RESOURCES_PRODUCT_NOTICE.md") -Force
+        Copy-ResourceFile -Src $prodNotice -Dst (Join-Path $RawfileOutDir "licenses\RESOURCES_PRODUCT_NOTICE.md")
     }
 }
 
