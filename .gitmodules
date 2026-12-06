@@ -1,0 +1,3 @@
+[submodule "third_party/SpektraLab"]
+	path = third_party/SpektraLab
+	url = https://github.com/JamesQiu2005/SpektraLab.git
