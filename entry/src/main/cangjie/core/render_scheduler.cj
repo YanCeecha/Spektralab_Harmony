@@ -3,11 +3,14 @@ package ohos_app_cangjie_entry.core
 import std.sync.Mutex
 import std.sync.AtomicInt64
 import kit.PerformanceAnalysisKit.Hilog
+import ohos_app_cangjie_entry.ffi.DecodedPhotoResult
 import ohos_app_cangjie_entry.ffi.NativeEngineHost
 import ohos_app_cangjie_entry.ffi.RenderedFrame
 import ohos_app_cangjie_entry.ffi.VulkanDiagnostics
 import ohos_app_cangjie_entry.ffi.probeVulkanDevice
 import ohos_app_cangjie_entry.ffi.runEngineSmokeTest
+import ohos_app_cangjie_entry.ffi.setupEdgeFonts
+import ohos_app_cangjie_entry.ffi.stampExportJpegExif
 
 public struct RenderUpdate {
     public let frame: RenderedFrame
@@ -28,12 +31,21 @@ public class RenderScheduler {
 
     private var pendingSeq = AtomicInt64(0)
     private var pendingParamsJson: String = ""
+    private var pendingShootSig: String = ""
     private var pendingTier: String = "live"
+    private var pendingPreferReprint: Bool = false
+    private var pendingCoalesceMs: Int64 = 0
     private var hasPendingWork: Bool = false
     private var workerRunning: Bool = false
+    private var lastRenderedShootSig: String = ""
+    private var lastRenderedTier: String = ""
     private var resourcesDir: String = ""
     private var vulkanInfo: VulkanDiagnostics = probeVulkanDevice()
     private var forceStripedOnMobile: Bool = false
+
+    public func getLatestSeq(): Int64 {
+        return pendingSeq.load()
+    }
 
     public func getVulkanInfo(): VulkanDiagnostics {
         return vulkanInfo
@@ -71,9 +83,14 @@ public class RenderScheduler {
             var ok = false
             var msg = ""
             synchronized(engineMutex) {
+                setupEdgeFonts(resDir)
                 let (s, m) = host.initialize(resDir)
                 ok = s
                 msg = m
+                if (ok) {
+                    let warmed = host.warmUp("kodak_portra_400", "kodak_portra_endura")
+                    Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Engine warm_up Portra 400 + Endura: ${warmed}"])
+                }
             }
             onDone(ok, msg, vk)
         }
@@ -89,31 +106,25 @@ public class RenderScheduler {
 
     public func openSampleAsync(
         params: FilmParams,
-        onOpened: (Bool, String, Array<UInt8>, UInt32, UInt32) -> Unit,
+        onOpened: (DecodedPhotoResult) -> Unit,
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
         let json = params.toWireJson(forceStripedOnMobile)
-        let seq = pendingSeq.fetchAdd(1) + 1
+        pendingSeq.fetchAdd(1)
+        host.cancelSession()
         spawn {
-            var ok = false
-            var msg = ""
-            var origRgba = Array<UInt8>()
-            var w: UInt32 = 0
-            var h: UInt32 = 0
+            var res = DecodedPhotoResult.fail("Engine busy")
             synchronized(engineMutex) {
-                let r = host.openSampleImage(1280, 800, json)
-                ok = r[0]
-                msg = r[1]
-                origRgba = r[2]
-                w = r[3]
-                h = r[4]
+                res = host.openSampleImage(1280, 800, json)
+                lastRenderedShootSig = ""
+                lastRenderedTier = ""
             }
-            onOpened(ok, msg, origRgba, w, h)
-            if (ok) {
-                scheduleRender(params, "live", onRendered, onError)
+            onOpened(res)
+            if (res.ok) {
+                scheduleRender(params, "live", 0, onRendered, onError)
             } else {
-                onError(msg)
+                onError(res.message)
             }
         }
     }
@@ -121,14 +132,14 @@ public class RenderScheduler {
     public func openGalleryUriAsync(
         uri: String,
         params: FilmParams,
-        onOpened: (Bool, String, Array<UInt8>, UInt32, UInt32) -> Unit,
+        onOpened: (DecodedPhotoResult) -> Unit,
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
         let json = params.toWireJson(forceStripedOnMobile)
         pendingSeq.fetchAdd(1)
+        host.cancelSession()
         spawn {
-            // Decode cap: 4096px long edge for mobile RAM safety while preserving rich ~12-16MP detail
             let decodeCap: UInt32 = if (vulkanInfo.deviceLocalMemoryMB > 0 && vulkanInfo.deviceLocalMemoryMB < 3072) {
                 3200
             } else {
@@ -136,43 +147,61 @@ public class RenderScheduler {
             }
             let openedOpt = MediaBridge.withReadOnlyFd(uri, { fd: Int32 =>
                 synchronized(engineMutex) {
-                    return host.openImageFromFd(fd, decodeCap, json)
+                    let r = host.openImageFromFd(fd, decodeCap, json)
+                    lastRenderedShootSig = ""
+                    lastRenderedTier = ""
+                    return r
                 }
             })
             match (openedOpt) {
-                case Some(r) =>
-                    onOpened(r[0], r[1], r[2], r[3], r[4])
-                    if (r[0]) {
-                        scheduleRender(params, "live", onRendered, onError)
+                case Some(res) =>
+                    onOpened(res)
+                    if (res.ok) {
+                        scheduleRender(params, "live", 0, onRendered, onError)
                     } else {
-                        onError(r[1])
+                        onError(res.message)
                     }
                 case None =>
-                    onOpened(false, "无法打开所选相册文件", Array<UInt8>(), 0, 0)
-                    onError("无法打开所选相册文件")
+                    let failRes = DecodedPhotoResult.fail("无法打开所选相册文件")
+                    onOpened(failRes)
+                    onError(failRes.message)
             }
         }
     }
 
-    // Latest-Wins coalescing render scheduler: slider drags never pile up stale Vulkan dispatches
+    // Latest-Wins coalescing scheduler with immediate spk_cancel on stale in-flight renders!
     public func scheduleRender(
         params: FilmParams,
         tier: String,
+        coalesceMs: Int64,
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
         let json = params.toWireJson(forceStripedOnMobile)
-        let seq = pendingSeq.fetchAdd(1) + 1
+        let shootSig = params.shootLayerSignature(forceStripedOnMobile)
+        let allowReprint = !params.scanFilm
+        pendingSeq.fetchAdd(1)
         var shouldStartWorker = false
+        var shouldCancelCurrent = false
 
         synchronized(queueMutex) {
             pendingParamsJson = json
+            pendingShootSig = shootSig
             pendingTier = tier
+            pendingPreferReprint = allowReprint
+            pendingCoalesceMs = coalesceMs
             hasPendingWork = true
             if (!workerRunning) {
                 workerRunning = true
                 shouldStartWorker = true
+            } else {
+                shouldCancelCurrent = true
             }
+        }
+
+        // Immediately cancel any stale render between Vulkan nodes so new edits never queue behind old work
+        if (shouldCancelCurrent) {
+            host.cancelSession()
         }
 
         if (shouldStartWorker) {
@@ -182,20 +211,150 @@ public class RenderScheduler {
         }
     }
 
-    // Auto-upgrade to high-resolution preview (3400px) after user pauses slider interaction
-    public func schedulePreviewUpgrade(
+    // Fast 3D LUT instant print stock preview (<40ms) followed by fast live-tier spectral reprint
+    public func switchPrintStockFast(
         params: FilmParams,
-        delayMs: Int64,
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
-        let capturedSeq = pendingSeq.load()
+        let printStock = params.printStock
         let snapshot = params.clone()
+        let lutSeq = pendingSeq.fetchAdd(1) + 1
+        host.cancelSession()
         spawn {
-            sleep(Duration.millisecond * delayMs)
-            if (pendingSeq.load() == capturedSeq) {
-                scheduleRender(snapshot, "preview", onRendered, onError)
+            var lutFrame: Option<RenderedFrame> = None
+            synchronized(engineMutex) {
+                if (host.hasSession && !snapshot.scanFilm) {
+                    let (okLut, _, fOpt) = host.previewStockLut(printStock, "live")
+                    if (okLut) {
+                        lutFrame = fOpt
+                    }
+                }
             }
+            match (lutFrame) {
+                case Some(f) => onRendered(RenderUpdate(f, "lut", lutSeq))
+                case None => ()
+            }
+            scheduleRender(snapshot, "live", 0, onRendered, onError)
+        }
+    }
+
+    // RFC-023 Scene Latitude: measure real dynamic range & auto-apply physical highlight/shadow roll-off
+    public func applyAutoSceneLatitudeAsync(
+        enable: Bool,
+        onDone: (Bool, String) -> Unit,
+        onRendered: (RenderUpdate) -> Unit,
+        onError: (String) -> Unit
+    ): Unit {
+        let seq = pendingSeq.fetchAdd(1) + 1
+        host.cancelSession()
+        spawn {
+            if (!enable) {
+                var okOff = false
+                var frameOpt: Option<RenderedFrame> = None
+                synchronized(engineMutex) {
+                    let (s, _) = host.setParams("{\"scene_latitude_active\":false}")
+                    okOff = s
+                    if (s) {
+                        let (rok, _, f) = host.renderTier("live")
+                        if (rok) {
+                            frameOpt = f
+                        }
+                    }
+                }
+                onDone(okOff, if (okOff) { "已关闭宽容度压缩" } else { "关闭失败" })
+                match (frameOpt) {
+                    case Some(f) => onRendered(RenderUpdate(f, "live", seq))
+                    case None => ()
+                }
+                return
+            }
+
+            var ok = false
+            var summary = ""
+            var frameOpt: Option<RenderedFrame> = None
+            synchronized(engineMutex) {
+                let (s, reply) = host.measureSceneLatitude("{}")
+                if (!s) {
+                    summary = reply
+                } else {
+                    let deltaOpt = extractJsonObjectField(reply, "params_delta")
+                    match (deltaOpt) {
+                        case Some(deltaJson) =>
+                            let (okSet, errSet) = host.setParams(deltaJson)
+                            if (okSet) {
+                                ok = true
+                                summary = "已按当前胶片特性曲线完成高光/暗部物理宽容度保护"
+                                let (rok, _, f) = host.renderTier("live")
+                                if (rok) {
+                                    frameOpt = f
+                                }
+                            } else {
+                                summary = errSet
+                            }
+                        case None =>
+                            ok = true
+                            summary = "当前画面反差已在胶片安全宽容度内，无需压缩"
+                    }
+                }
+            }
+            onDone(ok, summary)
+            match (frameOpt) {
+                case Some(f) => onRendered(RenderUpdate(f, "live", seq))
+                case None =>
+                    if (!ok) {
+                        onError(summary)
+                    }
+            }
+        }
+    }
+
+    private static func extractJsonObjectField(json: String, fieldName: String): Option<String> {
+        let needle = "\"${fieldName}\""
+        let idxOpt = json.indexOf(needle)
+        match (idxOpt) {
+            case None => return None
+            case Some(startIdx) =>
+                let bytes = json.toArray()
+                var i = startIdx + needle.size
+                while (i < bytes.size && bytes[i] != UInt8(b'{')) {
+                    if (bytes[i] == UInt8(b'n') && i + 3 < bytes.size && bytes[i + 1] == UInt8(b'u')) {
+                        return None
+                    }
+                    i += 1
+                }
+                if (i >= bytes.size) {
+                    return None
+                }
+                let objStart = i
+                var depth: Int64 = 0
+                var inStr = false
+                var escaped = false
+                while (i < bytes.size) {
+                    let ch = bytes[i]
+                    if (inStr) {
+                        if (escaped) {
+                            escaped = false
+                        } else if (ch == UInt8(b'\\')) {
+                            escaped = true
+                        } else if (ch == UInt8(b'"')) {
+                            inStr = false
+                        }
+                    } else {
+                        if (ch == UInt8(b'"')) {
+                            inStr = true
+                        } else if (ch == UInt8(b'{')) {
+                            depth += 1
+                        } else if (ch == UInt8(b'}')) {
+                            depth -= 1
+                            if (depth == 0) {
+                                return Some(String.fromUtf8(bytes[objStart..(i + 1)]))
+                            }
+                        }
+                    }
+                    i += 1
+                }
+                return None
         }
     }
 
@@ -205,6 +364,8 @@ public class RenderScheduler {
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
+        let seq = pendingSeq.fetchAdd(1) + 1
+        host.cancelSession()
         spawn {
             var ok = false
             var reply = ""
@@ -214,7 +375,7 @@ public class RenderScheduler {
                 ok = s
                 reply = r
                 if (ok) {
-                    let (rok, _, f) = host.renderTier("preview")
+                    let (rok, _, f) = host.renderTier("live", preferReprint: true)
                     if (rok) {
                         frameOpt = f
                     }
@@ -222,7 +383,7 @@ public class RenderScheduler {
             }
             onSolved(ok, reply)
             match (frameOpt) {
-                case Some(f) => onRendered(RenderUpdate(f, "preview", pendingSeq.fetchAdd(1) + 1))
+                case Some(f) => onRendered(RenderUpdate(f, "live", seq))
                 case None =>
                     if (!ok) {
                         onError(reply)
@@ -234,12 +395,15 @@ public class RenderScheduler {
     public func exportFullToSandboxAsync(
         params: FilmParams,
         outPath: String,
+        exifDate: String,
+        filmDisplayName: String,
         onDone: (Bool, String, UInt32, UInt32, Float64) -> Unit
     ): Unit {
-        // Force striped mode on full-resolution mobile export to respect maxStorageBufferRange
         let fullJson = params.toWireJson(true)
         let mime = params.exportFormat
         let quality = params.exportQuality
+        let keepExif = params.exportKeepExif
+        host.cancelSession()
         spawn {
             var result = (false, "Engine busy", UInt32(0), UInt32(0), 0.0)
             synchronized(engineMutex) {
@@ -249,6 +413,9 @@ public class RenderScheduler {
                 } else {
                     result = host.exportFullToPath(outPath, mime, quality)
                 }
+            }
+            if (result[0] && keepExif && mime == "image/jpeg") {
+                stampExportJpegExif(outPath, "SpektraLab Harmony · ${filmDisplayName}", exifDate)
             }
             onDone(result[0], result[1], result[2], result[3], result[4])
         }
@@ -261,6 +428,7 @@ public class RenderScheduler {
     }
 
     public func shutdown(): Unit {
+        host.cancelSession()
         synchronized(engineMutex) {
             host.destroy()
         }
@@ -272,7 +440,10 @@ public class RenderScheduler {
     ): Unit {
         while (true) {
             var json = ""
+            var shootSig = ""
             var tier = "live"
+            var allowReprint = false
+            var coalesceMs: Int64 = 0
             var seq: Int64 = 0
             synchronized(queueMutex) {
                 if (!hasPendingWork) {
@@ -280,9 +451,20 @@ public class RenderScheduler {
                     return
                 }
                 json = pendingParamsJson
+                shootSig = pendingShootSig
                 tier = pendingTier
+                allowReprint = pendingPreferReprint
+                coalesceMs = pendingCoalesceMs
                 seq = pendingSeq.load()
                 hasPendingWork = false
+            }
+
+            // Brief coalescing window during continuous slider drags to skip intermediate throws
+            if (coalesceMs > 0) {
+                sleep(Duration.millisecond * coalesceMs)
+                if (pendingSeq.load() != seq) {
+                    continue
+                }
             }
 
             var renderOk = false
@@ -295,10 +477,16 @@ public class RenderScheduler {
                     if (!okSet) {
                         errMsg = msgSet
                     } else {
-                        let (okR, msgR, fOpt) = host.renderTier(tier)
+                        let canFastReprint = allowReprint && !lastRenderedShootSig.isEmpty() &&
+                            (shootSig == lastRenderedShootSig) && (tier == lastRenderedTier)
+                        let (okR, msgR, fOpt) = host.renderTier(tier, preferReprint: canFastReprint)
                         renderOk = okR
                         errMsg = msgR
                         frameOpt = fOpt
+                        if (renderOk) {
+                            lastRenderedShootSig = shootSig
+                            lastRenderedTier = tier
+                        }
                     }
                 }
             }
@@ -309,6 +497,9 @@ public class RenderScheduler {
                         onRendered(RenderUpdate(frame, tier, seq))
                     case None => ()
                 }
+            } else if (errMsg == "CANCELLED") {
+                // Intentionally cancelled by a newer user edit; loop immediately to pick up latest work
+                continue
             } else if (!errMsg.isEmpty()) {
                 Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["Render failed: ${errMsg}"])
                 onError(errMsg)

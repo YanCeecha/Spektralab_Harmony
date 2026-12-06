@@ -13,6 +13,8 @@ typedef struct {
     uint32_t height;
     uint32_t original_width;
     uint32_t original_height;
+    char     exif_summary[192];
+    char     exif_date[32];
 } spk_ohos_decoded_image;
 
 typedef struct {
@@ -88,6 +90,39 @@ void spk_ohos_rgba16_histogram64(
     uint32_t height,
     uint32_t row_stride_px,
     uint32_t* out_bins_64
+);
+
+/* Compute 64-bin Luma + R + G + B histograms (normalized 0..1000 each) in a single pass. */
+void spk_ohos_rgba16_histogram_rgb64(
+    const uint16_t* rgba16,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride_px,
+    uint32_t* out_luma_64,
+    uint32_t* out_r_64,
+    uint32_t* out_g_64,
+    uint32_t* out_b_64
+);
+
+/* Configure SPEKTRALAB_FONT_DIR using HarmonyOS system fonts so film rebate text works. */
+void spk_ohos_setup_edge_fonts(const char* app_files_dir);
+
+/* Trigger a subtle linear-motor mechanical click (duration_ms in 1..40). Safe no-op if unsupported. */
+void spk_ohos_haptic_tick(int32_t duration_ms);
+
+/* Reliable POSIX read/write copy from sandbox src_fd into MediaLibrary dst_fd. */
+int32_t spk_ohos_copy_fd_to_fd(
+    int32_t src_fd,
+    int32_t dst_fd,
+    char* err_buf,
+    uint32_t err_cap
+);
+
+/* Stamp Software & optional DateTimeOriginal EXIF properties onto a sandbox JPEG file in-place. */
+int32_t spk_ohos_stamp_jpeg_exif(
+    const char* jpeg_path,
+    const char* software_tag,
+    const char* date_time_original
 );
 
 /* Pack engine RGBA16 output directly to fd via OH_ImagePackerNative (image/jpeg or image/png). */

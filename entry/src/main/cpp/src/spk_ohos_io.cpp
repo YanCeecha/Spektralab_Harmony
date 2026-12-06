@@ -2,6 +2,7 @@
 #include "spektralab/spk_engine.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -17,6 +19,7 @@
 #include <multimedia/image_framework/image/image_packer_native.h>
 #include <multimedia/image_framework/image/image_source_native.h>
 #include <multimedia/image_framework/image/pixelmap_native.h>
+#include <sensors/vibrator_type.h>
 #include <vulkan/vulkan_core.h>
 
 namespace {
@@ -31,6 +34,100 @@ void write_err(char* buf, uint32_t cap, const char* msg) {
         return;
     }
     std::snprintf(buf, cap, "%s", msg);
+}
+
+std::string read_exif_prop(OH_ImageSourceNative* source, const char* prop_key) {
+    if (!source || !prop_key) return "";
+    Image_String key{};
+    key.data = const_cast<char*>(prop_key);
+    key.size = std::strlen(prop_key);
+    Image_String val{};
+    val.data = nullptr;
+    val.size = 0;
+    Image_ErrorCode rc = OH_ImageSourceNative_GetImageProperty(source, &key, &val);
+    if (rc != IMAGE_SUCCESS || !val.data || val.size == 0) {
+        if (val.data) std::free(val.data);
+        return "";
+    }
+    std::string out(val.data, val.size);
+    std::free(val.data);
+    while (!out.empty() && (out.back() == '\0' || out.back() == ' ' || out.back() == '\r' || out.back() == '\n')) {
+        out.pop_back();
+    }
+    if (out == "default_exif_value" || out == "Unknown" || out == "0" || out == "0/1") {
+        return "";
+    }
+    return out;
+}
+
+void extract_exif_metadata(
+    OH_ImageSourceNative* source,
+    char* out_summary,
+    size_t summary_cap,
+    char* out_date,
+    size_t date_cap
+) {
+    if (out_summary && summary_cap > 0) out_summary[0] = '\0';
+    if (out_date && date_cap > 0) out_date[0] = '\0';
+    if (!source) return;
+
+    std::string model = read_exif_prop(source, "Model");
+    if (model.empty()) {
+        model = read_exif_prop(source, "Make");
+    }
+    std::string focal35 = read_exif_prop(source, "FocalLengthIn35mmFilm");
+    std::string focal = !focal35.empty() ? focal35 : read_exif_prop(source, "FocalLength");
+    std::string fnum = read_exif_prop(source, "FNumber");
+    std::string shutter = read_exif_prop(source, "ExposureTime");
+    std::string iso = read_exif_prop(source, "ISOSpeedRatings");
+    std::string dt = read_exif_prop(source, "DateTimeOriginal");
+    if (dt.empty()) {
+        dt = read_exif_prop(source, "DateTime");
+    }
+
+    if (out_date && date_cap > 0 && !dt.empty()) {
+        std::snprintf(out_date, date_cap, "%s", dt.c_str());
+    }
+
+    std::string summary;
+    auto append_part = [&](const std::string& s) {
+        if (s.empty()) return;
+        if (!summary.empty()) summary += " · ";
+        summary += s;
+    };
+    if (!model.empty()) append_part(model);
+    if (!focal.empty()) {
+        if (focal.find("mm") == std::string::npos) {
+            append_part(focal + "mm");
+        } else {
+            append_part(focal);
+        }
+    }
+    if (!fnum.empty()) {
+        if (fnum[0] == 'f' || fnum[0] == 'F') {
+            append_part(fnum);
+        } else {
+            append_part("f/" + fnum);
+        }
+    }
+    if (!shutter.empty()) {
+        if (shutter.find('s') == std::string::npos && shutter.find("sec") == std::string::npos) {
+            append_part(shutter + "s");
+        } else {
+            append_part(shutter);
+        }
+    }
+    if (!iso.empty()) {
+        if (iso.find("ISO") == std::string::npos) {
+            append_part("ISO " + iso);
+        } else {
+            append_part(iso);
+        }
+    }
+
+    if (out_summary && summary_cap > 0 && !summary.empty()) {
+        std::snprintf(out_summary, summary_cap, "%s", summary.c_str());
+    }
 }
 
 int32_t decode_image_source_to_f32(
@@ -149,10 +246,17 @@ int32_t decode_image_source_to_f32(
     out_img->height = h;
     out_img->original_width = orig_w > 0 ? orig_w : w;
     out_img->original_height = orig_h > 0 ? orig_h : h;
+    extract_exif_metadata(
+        source,
+        out_img->exif_summary,
+        sizeof(out_img->exif_summary),
+        out_img->exif_date,
+        sizeof(out_img->exif_date)
+    );
 
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                 "Decoded image %{public}ux%{public}u (orig %{public}ux%{public}u)",
-                 w, h, out_img->original_width, out_img->original_height);
+                 "Decoded image %{public}ux%{public}u (orig %{public}ux%{public}u) exif='%{public}s'",
+                 w, h, out_img->original_width, out_img->original_height, out_img->exif_summary);
     return 0;
 }
 
@@ -389,6 +493,8 @@ int32_t spk_ohos_generate_sample_f32(
     out_img->height = height;
     out_img->original_width = width;
     out_img->original_height = height;
+    std::snprintf(out_img->exif_summary, sizeof(out_img->exif_summary), "Darkroom Demo · 50mm · f/2.0 · 1/250s · ISO 400");
+    std::snprintf(out_img->exif_date, sizeof(out_img->exif_date), "2026:12:07 17:45:00");
     return 0;
 }
 
@@ -474,6 +580,191 @@ void spk_ohos_rgba16_histogram64(
     for (int i = 0; i < 64; ++i) {
         out_bins_64[i] = static_cast<uint32_t>((static_cast<uint64_t>(raw_bins[i]) * 1000ull) / max_bin);
     }
+}
+
+void spk_ohos_rgba16_histogram_rgb64(
+    const uint16_t* rgba16,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride_px,
+    uint32_t* out_luma_64,
+    uint32_t* out_r_64,
+    uint32_t* out_g_64,
+    uint32_t* out_b_64
+) {
+    if (out_luma_64) std::memset(out_luma_64, 0, 64u * sizeof(uint32_t));
+    if (out_r_64) std::memset(out_r_64, 0, 64u * sizeof(uint32_t));
+    if (out_g_64) std::memset(out_g_64, 0, 64u * sizeof(uint32_t));
+    if (out_b_64) std::memset(out_b_64, 0, 64u * sizeof(uint32_t));
+    if (!rgba16 || width == 0 || height == 0) return;
+
+    uint32_t stride = row_stride_px >= width ? row_stride_px : width;
+    uint32_t step = (width * height > 250000u) ? 2u : 1u;
+    uint32_t raw_l[64] = {0};
+    uint32_t raw_r[64] = {0};
+    uint32_t raw_g[64] = {0};
+    uint32_t raw_b[64] = {0};
+    uint32_t max_l = 1u;
+    uint32_t max_rgb = 1u;
+
+    for (uint32_t y = 0; y < height; y += step) {
+        const uint16_t* src = rgba16 + static_cast<size_t>(y) * stride * 4u;
+        for (uint32_t x = 0; x < width; x += step) {
+            uint32_t r = src[4u * x + 0u];
+            uint32_t g = src[4u * x + 1u];
+            uint32_t b = src[4u * x + 2u];
+            uint32_t luma = (r * 54u + g * 183u + b * 19u) >> 8;
+            uint32_t bl = std::min<uint32_t>(63u, luma >> 10);
+            uint32_t br = std::min<uint32_t>(63u, r >> 10);
+            uint32_t bg = std::min<uint32_t>(63u, g >> 10);
+            uint32_t bb = std::min<uint32_t>(63u, b >> 10);
+            max_l = std::max(max_l, ++raw_l[bl]);
+            max_rgb = std::max(max_rgb, ++raw_r[br]);
+            max_rgb = std::max(max_rgb, ++raw_g[bg]);
+            max_rgb = std::max(max_rgb, ++raw_b[bb]);
+        }
+    }
+    for (int i = 0; i < 64; ++i) {
+        if (out_luma_64) out_luma_64[i] = static_cast<uint32_t>((static_cast<uint64_t>(raw_l[i]) * 1000ull) / max_l);
+        if (out_r_64) out_r_64[i] = static_cast<uint32_t>((static_cast<uint64_t>(raw_r[i]) * 1000ull) / max_rgb);
+        if (out_g_64) out_g_64[i] = static_cast<uint32_t>((static_cast<uint64_t>(raw_g[i]) * 1000ull) / max_rgb);
+        if (out_b_64) out_b_64[i] = static_cast<uint32_t>((static_cast<uint64_t>(raw_b[i]) * 1000ull) / max_rgb);
+    }
+}
+
+void spk_ohos_setup_edge_fonts(const char* app_files_dir) {
+    if (!app_files_dir || !*app_files_dir) return;
+    std::string font_dir = std::string(app_files_dir) + "/edge_fonts";
+    mkdir(font_dir.c_str(), 0755);
+
+    const char* candidates[] = {
+        "/system/fonts/HarmonyOS_Sans.ttf",
+        "/system/fonts/HarmonyOS_Sans_Digit_Medium.ttf",
+        "/system/fonts/HarmonyOS_Sans_Regular.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/DroidSans.ttf"
+    };
+    const char* narrow_candidates[] = {
+        "/system/fonts/HarmonyOS_Sans_Condensed.ttf",
+        "/system/fonts/HarmonyOS_Sans.ttf"
+    };
+    const char* src_regular = nullptr;
+    for (const char* p : candidates) {
+        if (access(p, R_OK) == 0) {
+            src_regular = p;
+            break;
+        }
+    }
+    const char* src_narrow = src_regular;
+    for (const char* p : narrow_candidates) {
+        if (access(p, R_OK) == 0) {
+            src_narrow = p;
+            break;
+        }
+    }
+    if (src_regular) {
+        const char* targets[] = {
+            "LiberationSans-Regular.ttf",
+            "LiberationSans-Bold.ttf",
+            "LiberationMono-Bold.ttf"
+        };
+        for (const char* name : targets) {
+            std::string dst = font_dir + "/" + name;
+            unlink(dst.c_str());
+            symlink(src_regular, dst.c_str());
+        }
+        std::string narrow_dst = font_dir + "/LiberationSansNarrow-Regular.ttf";
+        unlink(narrow_dst.c_str());
+        symlink(src_narrow ? src_narrow : src_regular, narrow_dst.c_str());
+    }
+    setenv("SPEKTRALAB_FONT_DIR", font_dir.c_str(), 1);
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Edge font dir configured: %{public}s (src=%{public}s)",
+                 font_dir.c_str(), src_regular ? src_regular : "none");
+}
+
+void spk_ohos_haptic_tick(int32_t duration_ms) {
+    using PlayVibFn = int32_t (*)(int32_t, Vibrator_Attribute);
+    static PlayVibFn play_fn = []() -> PlayVibFn {
+        void* handle = dlopen("libohvibrator.z.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return nullptr;
+        return reinterpret_cast<PlayVibFn>(dlsym(handle, "OH_Vibrator_PlayVibration"));
+    }();
+    if (!play_fn) return;
+    int32_t clamped = std::clamp(duration_ms, 1, 40);
+    Vibrator_Attribute attr{};
+    attr.usage = VIBRATOR_USAGE_TOUCH;
+    play_fn(clamped, attr);
+}
+
+int32_t spk_ohos_copy_fd_to_fd(
+    int32_t src_fd,
+    int32_t dst_fd,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (src_fd < 0 || dst_fd < 0) {
+        write_err(err_buf, err_cap, "invalid file descriptor");
+        return -1;
+    }
+    lseek(src_fd, 0, SEEK_SET);
+    lseek(dst_fd, 0, SEEK_SET);
+    uint8_t buf[65536];
+    ssize_t total = 0;
+    while (true) {
+        ssize_t n = read(src_fd, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "read failed: %s (%d)", std::strerror(errno), errno);
+            write_err(err_buf, err_cap, msg);
+            return -2;
+        }
+        ssize_t written = 0;
+        while (written < n) {
+            ssize_t w = write(dst_fd, buf + written, static_cast<size_t>(n - written));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "write failed: %s (%d)", std::strerror(errno), errno);
+                write_err(err_buf, err_cap, msg);
+                return -3;
+            }
+            written += w;
+        }
+        total += n;
+    }
+    fsync(dst_fd);
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Copied %{public}lld bytes to gallery asset fd", static_cast<long long>(total));
+    return 0;
+}
+
+int32_t spk_ohos_stamp_jpeg_exif(
+    const char* jpeg_path,
+    const char* software_tag,
+    const char* date_time_original
+) {
+    if (!jpeg_path || !*jpeg_path) return -1;
+    OH_ImageSourceNative* source = nullptr;
+    Image_ErrorCode rc = OH_ImageSourceNative_CreateFromUri(
+        const_cast<char*>(jpeg_path), std::strlen(jpeg_path), &source);
+    if (rc != IMAGE_SUCCESS || !source) {
+        return -2;
+    }
+    auto set_prop = [&](const char* k, const char* v) {
+        if (!k || !v || !*v) return;
+        Image_String key{const_cast<char*>(k), std::strlen(k)};
+        Image_String val{const_cast<char*>(v), std::strlen(v)};
+        OH_ImageSourceNative_ModifyImageProperty(source, &key, &val);
+    };
+    set_prop("Software", software_tag);
+    if (date_time_original && *date_time_original) {
+        set_prop("DateTimeOriginal", date_time_original);
+    }
+    OH_ImageSourceNative_Release(source);
+    return 0;
 }
 
 int32_t spk_ohos_pack_rgba16_to_fd(

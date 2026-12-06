@@ -6,6 +6,7 @@ import std.collection.ArrayList
 // and entry/src/main/cpp/include/spk_ohos_io.h
 
 public const SPK_OK: Int32 = 0
+public const SPK_ERR_CANCELLED: Int32 = -7
 
 @C
 public struct SpkImage {
@@ -35,6 +36,8 @@ public struct SpkOhosDecodedImage {
     public var height: UInt32 = 0
     public var originalWidth: UInt32 = 0
     public var originalHeight: UInt32 = 0
+    public var exifSummary: VArray<UInt8, $192> = VArray<UInt8, $192>(repeat: 0)
+    public var exifDate: VArray<UInt8, $32> = VArray<UInt8, $32>(repeat: 0)
 }
 
 @C
@@ -67,8 +70,18 @@ foreign {
     func spk_set_params(session: CPointer<Unit>, paramsDeltaJson: CString, outJson: CPointer<CPointer<UInt8>>): Int32
     func spk_get_params(session: CPointer<Unit>, outJson: CPointer<CPointer<UInt8>>): Int32
     func spk_solve(session: CPointer<Unit>, target: CString, outJson: CPointer<CPointer<UInt8>>): Int32
+    func spk_scene_latitude(session: CPointer<Unit>, requestJson: CString, outJson: CPointer<CPointer<UInt8>>): Int32
     func spk_render(session: CPointer<Unit>, tier: CString, out: CPointer<SpkResult>): Int32
     func spk_reprint(session: CPointer<Unit>, tier: CString, out: CPointer<SpkResult>): Int32
+    func spk_preview_stock_lut(
+        session: CPointer<Unit>,
+        printStock: CString,
+        tier: CString,
+        out: CPointer<SpkResult>,
+        outJson: CPointer<CPointer<UInt8>>
+    ): Int32
+    func spk_print_lut_catalog(engine: CPointer<Unit>): CString
+    func spk_cancel(session: CPointer<Unit>, progressId: CPointer<UInt8>): Unit
     func spk_result_free(result: CPointer<SpkResult>): Unit
     func spk_session_release(session: CPointer<Unit>): Unit
 
@@ -120,6 +133,29 @@ foreign {
         rowStridePx: UInt32,
         outBins64: CPointer<UInt32>
     ): Unit
+    func spk_ohos_rgba16_histogram_rgb64(
+        rgba16: CPointer<UInt16>,
+        width: UInt32,
+        height: UInt32,
+        rowStridePx: UInt32,
+        outLuma64: CPointer<UInt32>,
+        outR64: CPointer<UInt32>,
+        outG64: CPointer<UInt32>,
+        outB64: CPointer<UInt32>
+    ): Unit
+    func spk_ohos_setup_edge_fonts(appFilesDir: CString): Unit
+    func spk_ohos_haptic_tick(durationMs: Int32): Unit
+    func spk_ohos_copy_fd_to_fd(
+        srcFd: Int32,
+        dstFd: Int32,
+        errBuf: CPointer<UInt8>,
+        errCap: UInt32
+    ): Int32
+    func spk_ohos_stamp_jpeg_exif(
+        jpegPath: CString,
+        softwareTag: CString,
+        dateTimeOriginal: CString
+    ): Int32
     func spk_ohos_pack_rgba16_to_fd(
         rgba16: CPointer<UInt16>,
         width: UInt32,
@@ -159,6 +195,78 @@ public func fixedBytesToString256(arr: VArray<UInt8, $256>): String {
         bytes.add(b)
     }
     return String.fromUtf8(bytes.toArray())
+}
+
+public func fixedBytesToString192(arr: VArray<UInt8, $192>): String {
+    let bytes = ArrayList<UInt8>()
+    for (i in 0..192) {
+        let b = arr[i]
+        if (b == 0) {
+            break
+        }
+        bytes.add(b)
+    }
+    return String.fromUtf8(bytes.toArray())
+}
+
+public func fixedBytesToString32(arr: VArray<UInt8, $32>): String {
+    let bytes = ArrayList<UInt8>()
+    for (i in 0..32) {
+        let b = arr[i]
+        if (b == 0) {
+            break
+        }
+        bytes.add(b)
+    }
+    return String.fromUtf8(bytes.toArray())
+}
+
+public func triggerHapticTick(durationMs: Int32): Unit {
+    unsafe {
+        spk_ohos_haptic_tick(durationMs)
+    }
+}
+
+public func setupEdgeFonts(appFilesDir: String): Unit {
+    unsafe {
+        let cDir = LibC.mallocCString(appFilesDir)
+        try {
+            spk_ohos_setup_edge_fonts(cDir)
+        } finally {
+            LibC.free(cDir)
+        }
+    }
+}
+
+public func copyFdToFd(srcFd: Int32, dstFd: Int32): (Bool, String) {
+    let errBuf = Array<UInt8>(256, repeat: 0)
+    let rc: Int32 = unsafe {
+        let handle = acquireArrayRawData(errBuf)
+        try {
+            spk_ohos_copy_fd_to_fd(srcFd, dstFd, handle.pointer, UInt32(errBuf.size))
+        } finally {
+            releaseArrayRawData(handle)
+        }
+    }
+    if (rc != 0) {
+        return (false, cBufToString(errBuf))
+    }
+    return (true, "OK")
+}
+
+public func stampExportJpegExif(jpegPath: String, softwareTag: String, dateTimeOriginal: String): Unit {
+    unsafe {
+        let cPath = LibC.mallocCString(jpegPath)
+        let cSoft = LibC.mallocCString(softwareTag)
+        let cDate = LibC.mallocCString(dateTimeOriginal)
+        try {
+            spk_ohos_stamp_jpeg_exif(cPath, cSoft, cDate)
+        } finally {
+            LibC.free(cDate)
+            LibC.free(cSoft)
+            LibC.free(cPath)
+        }
+    }
 }
 
 public func cBufToString(buf: Array<UInt8>): String {
@@ -251,6 +359,44 @@ public func runEngineSmokeTest(resourcesDir: String): String {
     return cBufToString(outBuf)
 }
 
+public class DecodedPhotoResult {
+    public let ok: Bool
+    public let message: String
+    public let origRgba: Array<UInt8>
+    public let width: UInt32
+    public let height: UInt32
+    public let originalWidth: UInt32
+    public let originalHeight: UInt32
+    public let exifSummary: String
+    public let exifDate: String
+
+    public init(
+        ok: Bool,
+        message: String,
+        origRgba: Array<UInt8>,
+        width: UInt32,
+        height: UInt32,
+        originalWidth: UInt32,
+        originalHeight: UInt32,
+        exifSummary: String,
+        exifDate: String
+    ) {
+        this.ok = ok
+        this.message = message
+        this.origRgba = origRgba
+        this.width = width
+        this.height = height
+        this.originalWidth = originalWidth
+        this.originalHeight = originalHeight
+        this.exifSummary = exifSummary
+        this.exifDate = exifDate
+    }
+
+    public static func fail(msg: String): DecodedPhotoResult {
+        return DecodedPhotoResult(false, msg, Array<UInt8>(), 0, 0, 0, 0, "", "")
+    }
+}
+
 public class RenderedFrame {
     public let rgba8: Array<UInt8>
     public let width: UInt32
@@ -258,6 +404,9 @@ public class RenderedFrame {
     public let elapsedMs: Float64
     public let reprint: Bool
     public let histogram64: Array<UInt32>
+    public let histR64: Array<UInt32>
+    public let histG64: Array<UInt32>
+    public let histB64: Array<UInt32>
 
     public init(
         rgba8: Array<UInt8>,
@@ -265,7 +414,10 @@ public class RenderedFrame {
         height: UInt32,
         elapsedMs: Float64,
         reprint: Bool,
-        histogram64: Array<UInt32>
+        histogram64: Array<UInt32>,
+        histR64: Array<UInt32>,
+        histG64: Array<UInt32>,
+        histB64: Array<UInt32>
     ) {
         this.rgba8 = rgba8
         this.width = width
@@ -273,6 +425,9 @@ public class RenderedFrame {
         this.elapsedMs = elapsedMs
         this.reprint = reprint
         this.histogram64 = histogram64
+        this.histR64 = histR64
+        this.histG64 = histG64
+        this.histB64 = histB64
     }
 }
 
@@ -352,6 +507,48 @@ public class NativeEngineHost {
         }
     }
 
+    public func warmUp(filmStock: String, printStock: String): Bool {
+        if (enginePtr.isNull()) {
+            return false
+        }
+        var outJsonPtr = CPointer<UInt8>()
+        let st: Int32 = unsafe {
+            let cFilm = LibC.mallocCString(filmStock)
+            let cPrint = LibC.mallocCString(printStock)
+            try {
+                let code = spk_warm_up(enginePtr, cFilm, cPrint, inout outJsonPtr)
+                if (!outJsonPtr.isNull()) {
+                    spk_string_free(CString(outJsonPtr))
+                }
+                code
+            } finally {
+                LibC.free(cPrint)
+                LibC.free(cFilm)
+            }
+        }
+        return st == SPK_OK
+    }
+
+    public func getPrintLutCatalogJson(): String {
+        if (enginePtr.isNull()) {
+            return "{}"
+        }
+        unsafe {
+            let s = spk_print_lut_catalog(enginePtr)
+            return if (s.isNull()) { "{}" } else { s.toString() }
+        }
+    }
+
+    public func cancelSession(): Unit {
+        let ptr = sessionPtr
+        if (!ptr.isNull()) {
+            unsafe {
+                // Pass NULL progress_id so engine.cpp cancels whichever render is currently in flight
+                spk_cancel(ptr, CPointer<UInt8>())
+            }
+        }
+    }
+
     public func closeSession(): Unit {
         if (!sessionPtr.isNull()) {
             unsafe {
@@ -363,21 +560,21 @@ public class NativeEngineHost {
         currentHeight = 0
     }
 
-    public func openSampleImage(width: UInt32, height: UInt32, paramsJson: String): (Bool, String, Array<UInt8>, UInt32, UInt32) {
+    public func openSampleImage(width: UInt32, height: UInt32, paramsJson: String): DecodedPhotoResult {
         if (enginePtr.isNull()) {
-            return (false, "Engine not initialized", Array<UInt8>(), 0, 0)
+            return DecodedPhotoResult.fail("Engine not initialized")
         }
         var decoded = SpkOhosDecodedImage()
         let rc = unsafe { spk_ohos_generate_sample_f32(width, height, inout decoded) }
         if (rc != 0 || decoded.rgbF32.isNull()) {
-            return (false, "Failed to generate sample image", Array<UInt8>(), 0, 0)
+            return DecodedPhotoResult.fail("Failed to generate sample image")
         }
         return openDecodedImage(decoded, paramsJson)
     }
 
-    public func openImageFromFd(fd: Int32, maxLongEdge: UInt32, paramsJson: String): (Bool, String, Array<UInt8>, UInt32, UInt32) {
+    public func openImageFromFd(fd: Int32, maxLongEdge: UInt32, paramsJson: String): DecodedPhotoResult {
         if (enginePtr.isNull()) {
-            return (false, "Engine not initialized", Array<UInt8>(), 0, 0)
+            return DecodedPhotoResult.fail("Engine not initialized")
         }
         var decoded = SpkOhosDecodedImage()
         let errBuf = Array<UInt8>(256, repeat: 0)
@@ -390,16 +587,21 @@ public class NativeEngineHost {
             }
         }
         if (rc != 0 || decoded.rgbF32.isNull()) {
-            return (false, "Decode failed: ${cBufToString(errBuf)}", Array<UInt8>(), 0, 0)
+            return DecodedPhotoResult.fail("Decode failed: ${cBufToString(errBuf)}")
         }
         return openDecodedImage(decoded, paramsJson)
     }
 
-    private func openDecodedImage(decodedIn: SpkOhosDecodedImage, paramsJson: String): (Bool, String, Array<UInt8>, UInt32, UInt32) {
+    private func openDecodedImage(decodedIn: SpkOhosDecodedImage, paramsJson: String): DecodedPhotoResult {
         var decoded = decodedIn
         closeSession()
 
-        // Capture a downsized/direct RGBA8 copy of the original image for Before/After comparison
+        let origW = decoded.originalWidth
+        let origH = decoded.originalHeight
+        let exifSum = fixedBytesToString192(decoded.exifSummary)
+        let exifDt = fixedBytesToString32(decoded.exifDate)
+
+        // Capture an RGBA8 copy of the original image for Before/After & Split-Wipe comparison
         let origBytes = Int64(decoded.width) * Int64(decoded.height) * 4
         let origRgba = Array<UInt8>(origBytes, repeat: 0)
         unsafe {
@@ -439,12 +641,12 @@ public class NativeEngineHost {
                 let s = spk_last_error(enginePtr)
                 if (s.isNull()) { "spk_open failed" } else { s.toString() }
             }
-            return (false, errMsg, Array<UInt8>(), 0, 0)
+            return DecodedPhotoResult.fail(errMsg)
         }
 
         currentWidth = img.width
         currentHeight = img.height
-        return (true, openMsg, origRgba, img.width, img.height)
+        return DecodedPhotoResult(true, openMsg, origRgba, img.width, img.height, origW, origH, exifSum, exifDt)
     }
 
     public func setParams(paramsDeltaJson: String): (Bool, String) {
@@ -507,7 +709,73 @@ public class NativeEngineHost {
         return (true, reply)
     }
 
-    public func renderTier(tier: String): (Bool, String, Option<RenderedFrame>) {
+    public func measureSceneLatitude(requestJson: String): (Bool, String) {
+        if (sessionPtr.isNull()) {
+            return (false, "No active session")
+        }
+        var outJsonPtr = CPointer<UInt8>()
+        var reply = ""
+        let st: Int32 = unsafe {
+            let cReq = LibC.mallocCString(requestJson)
+            try {
+                let code = spk_scene_latitude(sessionPtr, cReq, inout outJsonPtr)
+                if (!outJsonPtr.isNull()) {
+                    let cs = CString(outJsonPtr)
+                    reply = cs.toString()
+                    spk_string_free(cs)
+                }
+                code
+            } finally {
+                LibC.free(cReq)
+            }
+        }
+        if (st != SPK_OK) {
+            let errMsg = unsafe {
+                let s = spk_last_error(enginePtr)
+                if (s.isNull()) { "spk_scene_latitude failed (${st})" } else { s.toString() }
+            }
+            return (false, errMsg)
+        }
+        return (true, reply)
+    }
+
+    private func extractFrameFromResult(resIn: SpkResult, forceReprint: Bool): RenderedFrame {
+        var res = resIn
+        let rgbaBytes = Int64(res.width) * Int64(res.height) * 4
+        let rgba8 = Array<UInt8>(rgbaBytes, repeat: 0)
+        let histL = Array<UInt32>(64, repeat: 0)
+        let histR = Array<UInt32>(64, repeat: 0)
+        let histG = Array<UInt32>(64, repeat: 0)
+        let histB = Array<UInt32>(64, repeat: 0)
+        let w = res.width
+        let h = res.height
+        let elapsed = res.elapsedMs
+        let isReprint = forceReprint || (res.reprint != 0)
+        unsafe {
+            let dstHandle = acquireArrayRawData(rgba8)
+            let hlHandle = acquireArrayRawData(histL)
+            let hrHandle = acquireArrayRawData(histR)
+            let hgHandle = acquireArrayRawData(histG)
+            let hbHandle = acquireArrayRawData(histB)
+            try {
+                spk_ohos_rgba16_to_rgba8(res.rgba16, res.width, res.height, res.rowStridePx, dstHandle.pointer)
+                spk_ohos_rgba16_histogram_rgb64(
+                    res.rgba16, res.width, res.height, res.rowStridePx,
+                    hlHandle.pointer, hrHandle.pointer, hgHandle.pointer, hbHandle.pointer
+                )
+            } finally {
+                releaseArrayRawData(hbHandle)
+                releaseArrayRawData(hgHandle)
+                releaseArrayRawData(hrHandle)
+                releaseArrayRawData(hlHandle)
+                releaseArrayRawData(dstHandle)
+                spk_result_free(inout res)
+            }
+        }
+        return RenderedFrame(rgba8, w, h, elapsed, isReprint, histL, histR, histG, histB)
+    }
+
+    public func renderTier(tier: String, preferReprint!: Bool = false): (Bool, String, Option<RenderedFrame>) {
         if (sessionPtr.isNull()) {
             return (false, "No active session", None)
         }
@@ -515,10 +783,25 @@ public class NativeEngineHost {
         let st: Int32 = unsafe {
             let cTier = LibC.mallocCString(tier)
             try {
-                spk_render(sessionPtr, cTier, inout res)
+                if (preferReprint) {
+                    let rp = spk_reprint(sessionPtr, cTier, inout res)
+                    if (rp == SPK_OK && !res.rgba16.isNull() && res.width > 0 && res.height > 0) {
+                        rp
+                    } else {
+                        spk_result_free(inout res)
+                        res = SpkResult()
+                        spk_render(sessionPtr, cTier, inout res)
+                    }
+                } else {
+                    spk_render(sessionPtr, cTier, inout res)
+                }
             } finally {
                 LibC.free(cTier)
             }
+        }
+        if (st == SPK_ERR_CANCELLED) {
+            unsafe { spk_result_free(inout res) }
+            return (false, "CANCELLED", None)
         }
         if (st != SPK_OK || res.rgba16.isNull() || res.width == 0 || res.height == 0) {
             let errMsg = unsafe {
@@ -529,30 +812,39 @@ public class NativeEngineHost {
             return (false, errMsg, None)
         }
 
-        let rgbaBytes = Int64(res.width) * Int64(res.height) * 4
-        let rgba8 = Array<UInt8>(rgbaBytes, repeat: 0)
-        let hist64 = Array<UInt32>(64, repeat: 0)
-        unsafe {
-            let dstHandle = acquireArrayRawData(rgba8)
-            let histHandle = acquireArrayRawData(hist64)
+        let frame = extractFrameFromResult(res, false)
+        return (true, "OK", Some(frame))
+    }
+
+    public func previewStockLut(printStock: String, tier: String): (Bool, String, Option<RenderedFrame>) {
+        if (sessionPtr.isNull()) {
+            return (false, "No active session", None)
+        }
+        var res = SpkResult()
+        var outJsonPtr = CPointer<UInt8>()
+        let st: Int32 = unsafe {
+            let cPrint = LibC.mallocCString(printStock)
+            let cTier = LibC.mallocCString(tier)
             try {
-                spk_ohos_rgba16_to_rgba8(res.rgba16, res.width, res.height, res.rowStridePx, dstHandle.pointer)
-                spk_ohos_rgba16_histogram64(res.rgba16, res.width, res.height, res.rowStridePx, histHandle.pointer)
+                let code = spk_preview_stock_lut(sessionPtr, cPrint, cTier, inout res, inout outJsonPtr)
+                if (!outJsonPtr.isNull()) {
+                    spk_string_free(CString(outJsonPtr))
+                }
+                code
             } finally {
-                releaseArrayRawData(histHandle)
-                releaseArrayRawData(dstHandle)
-                spk_result_free(inout res)
+                LibC.free(cTier)
+                LibC.free(cPrint)
             }
         }
-
-        let frame = RenderedFrame(
-            rgba8,
-            res.width,
-            res.height,
-            res.elapsedMs,
-            res.reprint != 0,
-            hist64
-        )
+        if (st == SPK_ERR_CANCELLED) {
+            unsafe { spk_result_free(inout res) }
+            return (false, "CANCELLED", None)
+        }
+        if (st != SPK_OK || res.rgba16.isNull() || res.width == 0 || res.height == 0) {
+            unsafe { spk_result_free(inout res) }
+            return (false, "LUT unavailable", None)
+        }
+        let frame = extractFrameFromResult(res, true)
         return (true, "OK", Some(frame))
     }
 
@@ -568,6 +860,10 @@ public class NativeEngineHost {
             } finally {
                 LibC.free(cTier)
             }
+        }
+        if (st == SPK_ERR_CANCELLED) {
+            unsafe { spk_result_free(inout res) }
+            return (false, "已取消导出", 0, 0, 0.0)
         }
         if (st != SPK_OK || res.rgba16.isNull() || res.width == 0 || res.height == 0) {
             let errMsg = unsafe {
@@ -618,6 +914,10 @@ public class NativeEngineHost {
             } finally {
                 LibC.free(cTier)
             }
+        }
+        if (st == SPK_ERR_CANCELLED) {
+            unsafe { spk_result_free(inout res) }
+            return (false, "已取消导出", 0, 0, 0.0)
         }
         if (st != SPK_OK || res.rgba16.isNull() || res.width == 0 || res.height == 0) {
             let errMsg = unsafe {

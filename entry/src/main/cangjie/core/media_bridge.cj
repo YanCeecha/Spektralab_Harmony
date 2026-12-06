@@ -1,5 +1,6 @@
 package ohos_app_cangjie_entry.core
 
+import std.collection.ArrayList
 import std.collection.HashMap
 import std.time.DateTime
 import kit.AbilityKit.UIAbilityContext
@@ -23,6 +24,7 @@ import kit.MediaLibraryKit.PhotoSubtype
 import kit.PerformanceAnalysisKit.Hilog
 import ohos.business_exception.BusinessException
 import ohos.callback_invoke.Callback1Argument
+import ohos_app_cangjie_entry.ffi.copyFdToFd
 
 class AssetsCreationCallback <: Callback1Argument<Array<String>> {
     private let srcSandboxPath: String
@@ -47,15 +49,26 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
         let dstUri = uris[0]
         try {
             let srcFile = FileIo.open(srcSandboxPath, mode: OpenMode.READ_ONLY)
-            let dstFile = FileIo.open(dstUri, mode: OpenMode.READ_WRITE | OpenMode.CREATE)
+            // MediaLibrary asset URI returned by showAssetsCreationDialog already exists;
+            // MUST open without OpenMode.CREATE (O_CREAT causes EPERM on file://media/Photo/...).
+            let dstFile = try {
+                FileIo.open(dstUri, mode: OpenMode.READ_WRITE)
+            } catch (_: Exception) {
+                FileIo.open(dstUri, mode: OpenMode.WRITE_ONLY)
+            }
             try {
-                FileIo.copyFile(srcFile.fd, dstFile.fd)
+                let (copiedOk, copyErr) = copyFdToFd(srcFile.fd, dstFile.fd)
+                if (!copiedOk) {
+                    onDone(false, "写入相册失败: ${copyErr}")
+                    return
+                }
             } finally {
                 FileIo.close(srcFile)
                 FileIo.close(dstFile)
             }
             onDone(true, "已保存至系统相册")
         } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["Gallery write failed uri=${dstUri}: ${e.message}"])
             onDone(false, "写入相册失败: ${e.message}")
         }
     }
@@ -96,7 +109,8 @@ public class MediaBridge {
             params["filterMediaType"] = WantValueType.StringValue("FILTER_MEDIA_TYPE_IMAGE")
 
             let want = Want(
-                action: "ohos.want.action.photoPicker",
+                bundleName: "com.huawei.hmos.photos",
+                abilityName: "com.huawei.hmos.photos.MainAbility",
                 parameters: params
             )
             ctx.startAbilityForResult(want, { err: Option<BusinessException>, data: Option<AbilityResult> =>
@@ -137,6 +151,65 @@ public class MediaBridge {
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["startAbilityForResult photoPicker failed: ${e.message}"])
             onResult(None, "无法拉起系统相册: ${e.message}")
+        }
+    }
+
+    // Open HarmonyOS System Photo Picker for multi-photo film roll import (up to maxCount photos)
+    public static func pickPhotosBatchFromGallery(
+        ctx: UIAbilityContext,
+        maxCount: Int64,
+        onResult: (Array<String>, String) -> Unit
+    ): Unit {
+        try {
+            let params = HashMap<String, WantValueType>()
+            params["uri"] = WantValueType.StringValue("multipleselect")
+            params["maxSelectCount"] = WantValueType.Int64Value(maxCount)
+            params["filterMediaType"] = WantValueType.StringValue("FILTER_MEDIA_TYPE_IMAGE")
+
+            let want = Want(
+                bundleName: "com.huawei.hmos.photos",
+                abilityName: "com.huawei.hmos.photos.MainAbility",
+                parameters: params
+            )
+            ctx.startAbilityForResult(want, { err: Option<BusinessException>, data: Option<AbilityResult> =>
+                match (err) {
+                    case Some(e) =>
+                        Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["Batch PhotoPicker error: ${e.message}"])
+                        onResult(Array<String>(), "批量选图失败: ${e.message}")
+                        return
+                    case None => ()
+                }
+                match (data) {
+                    case Some(res) =>
+                        let retParams = res.want.parameters
+                        let uris = ArrayList<String>()
+                        if (retParams.contains("select-item-list")) {
+                            match (retParams["select-item-list"]) {
+                                case WantValueType.ArrayValue(items) =>
+                                    for (item in items) {
+                                        match (item) {
+                                            case WantValueType.StringValue(u) =>
+                                                if (!u.isEmpty()) {
+                                                    uris.add(u)
+                                                }
+                                            case _ => ()
+                                        }
+                                    }
+                                case WantValueType.StringValue(u) =>
+                                    if (!u.isEmpty()) {
+                                        uris.add(u)
+                                    }
+                                case _ => ()
+                            }
+                        }
+                        onResult(uris.toArray(), if (uris.size == 0) { "未选择图片" } else { "" })
+                    case None =>
+                        onResult(Array<String>(), "未选择图片")
+                }
+            })
+        } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["pickPhotosBatchFromGallery failed: ${e.message}"])
+            onResult(Array<String>(), "无法拉起批量选图: ${e.message}")
         }
     }
 

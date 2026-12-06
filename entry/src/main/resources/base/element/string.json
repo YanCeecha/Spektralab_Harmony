@@ -2,15 +2,19 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "module description"
+      "value": "SpektraLab Harmony 物理胶片暗房"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "description"
+      "value": "81波长光谱计算物理胶片与暗房印相模拟器"
     },
     {
       "name": "EntryAbility_label",
       "value": "SpektraLab"
+    },
+    {
+      "name": "distributed_datasync_reason",
+      "value": "用于在您的华为手机、平板与电脑之间自动同步自定义胶片暗房配方"
     }
   ]
 }
