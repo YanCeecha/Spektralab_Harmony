@@ -135,4 +135,11 @@ public class StockCatalog {
         }
         return None
     }
+
+    public static func isSlideFilm(id: String): Bool {
+        match (findFilm(id)) {
+            case Some(s) => return s.isSlide
+            case None => return false
+        }
+    }
 }

@@ -238,7 +238,7 @@ public func setupEdgeFonts(appFilesDir: String): Unit {
     }
 }
 
-public func copyFdToFd(srcFd: Int32, dstFd: Int32): (Bool, String) {
+public func copyFdToFd(srcFd: Int32, dstFd: Int32): (Bool, Int64, String) {
     let errBuf = Array<UInt8>(256, repeat: 0)
     let rc: Int32 = unsafe {
         let handle = acquireArrayRawData(errBuf)
@@ -248,10 +248,11 @@ public func copyFdToFd(srcFd: Int32, dstFd: Int32): (Bool, String) {
             releaseArrayRawData(handle)
         }
     }
-    if (rc != 0) {
-        return (false, cBufToString(errBuf))
+    if (rc <= 0) {
+        let err = cBufToString(errBuf)
+        return (false, 0, if (err.isEmpty()) { "copy returned ${rc}" } else { err })
     }
-    return (true, "OK")
+    return (true, Int64(rc), "OK")
 }
 
 public func stampExportJpegExif(jpegPath: String, softwareTag: String, dateTimeOriginal: String): Unit {

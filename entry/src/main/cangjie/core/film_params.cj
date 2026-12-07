@@ -279,9 +279,14 @@ public class FilmParams {
         this.filmStock = stock.id
         if (stock.isSlide) {
             this.scanFilm = true
+            // Upstream native engine refuses black/white correction on directly scanned positive (slide) film
+            this.scannerWhiteCorrection = false
+            this.scannerBlackCorrection = false
         } else {
             this.scanFilm = false
             this.printStock = stock.defaultPrint
+            this.scannerWhiteCorrection = true
+            this.scannerBlackCorrection = true
         }
         this.printExposure = 1.0
         this.yFilterShift = 0.0
@@ -317,7 +322,12 @@ public class FilmParams {
     }
 
     public func toWireJson(forceStriped: Bool): String {
-        let useStriped = this.striped || forceStriped
+        // Upstream overscan.cpp refuses striped=true; disable striped when overscan border is active
+        let useStriped = (this.striped || forceStriped) && !this.overscanActive
+        // Upstream pipeline.cpp refuses scanner B/W correction on directly scanned positive/slide films
+        let isPositiveDirectScan = StockCatalog.isSlideFilm(this.filmStock) && this.scanFilm
+        let effWhiteCorr = if (isPositiveDirectScan) { false } else { this.scannerWhiteCorrection }
+        let effBlackCorr = if (isPositiveDirectScan) { false } else { this.scannerBlackCorrection }
         let boolStr = { b: Bool => if (b) { "true" } else { "false" } }
         let safeDate = escapeJsonStr(this.dateImprintText)
         return "{" +
@@ -368,8 +378,8 @@ public class FilmParams {
             "\"preflash_exposure\":${this.preflashExposure}," +
             "\"glare_active\":${boolStr(this.glareActive)}," +
             "\"glare_amount\":${this.glareAmount}," +
-            "\"scanner_white_correction\":${boolStr(this.scannerWhiteCorrection)}," +
-            "\"scanner_black_correction\":${boolStr(this.scannerBlackCorrection)}," +
+            "\"scanner_white_correction\":${boolStr(effWhiteCorr)}," +
+            "\"scanner_black_correction\":${boolStr(effBlackCorr)}," +
             "\"contrast_mask_active\":${boolStr(this.contrastMaskActive)}," +
             "\"contrast_mask_highlights\":${this.contrastMaskHighlights}," +
             "\"contrast_mask_shadows\":${this.contrastMaskShadows}," +

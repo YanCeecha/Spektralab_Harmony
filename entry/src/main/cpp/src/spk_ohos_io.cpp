@@ -738,7 +738,11 @@ int32_t spk_ohos_copy_fd_to_fd(
     fsync(dst_fd);
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
                  "Copied %{public}lld bytes to gallery asset fd", static_cast<long long>(total));
-    return 0;
+    if (total <= 0) {
+        write_err(err_buf, err_cap, "source image file is empty (0 bytes)");
+        return -4;
+    }
+    return static_cast<int32_t>(total);
 }
 
 int32_t spk_ohos_stamp_jpeg_exif(

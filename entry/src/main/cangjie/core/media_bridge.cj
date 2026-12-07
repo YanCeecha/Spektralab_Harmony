@@ -47,6 +47,7 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
             return
         }
         let dstUri = uris[0]
+        Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Gallery dialog granted uri=${dstUri}, src=${srcSandboxPath}"])
         try {
             let srcFile = FileIo.open(srcSandboxPath, mode: OpenMode.READ_ONLY)
             // MediaLibrary asset URI returned by showAssetsCreationDialog already exists;
@@ -56,8 +57,10 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
             } catch (_: Exception) {
                 FileIo.open(dstUri, mode: OpenMode.WRITE_ONLY)
             }
+            var copiedBytes: Int64 = 0
             try {
-                let (copiedOk, copyErr) = copyFdToFd(srcFile.fd, dstFile.fd)
+                let (copiedOk, bytes, copyErr) = copyFdToFd(srcFile.fd, dstFile.fd)
+                copiedBytes = bytes
                 if (!copiedOk) {
                     onDone(false, "写入相册失败: ${copyErr}")
                     return
@@ -66,7 +69,14 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
                 FileIo.close(srcFile)
                 FileIo.close(dstFile)
             }
-            onDone(true, "已保存至系统相册")
+            let mbTenth = (copiedBytes * 10) / (1024 * 1024)
+            let sizeStr = if (mbTenth >= 10) {
+                "${mbTenth / 10}.${mbTenth % 10} MB"
+            } else {
+                "${copiedBytes / 1024} KB"
+            }
+            Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Gallery asset written OK: ${copiedBytes} bytes -> ${dstUri}"])
+            onDone(true, "已保存至系统相册 (${sizeStr})")
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["Gallery write failed uri=${dstUri}: ${e.message}"])
             onDone(false, "写入相册失败: ${e.message}")

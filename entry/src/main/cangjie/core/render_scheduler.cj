@@ -415,7 +415,9 @@ public class RenderScheduler {
                 }
             }
             if (result[0] && keepExif && mime == "image/jpeg") {
-                stampExportJpegExif(outPath, "SpektraLab Harmony · ${filmDisplayName}", exifDate)
+                // Stamp SpektraLab film metadata into Software tag ONLY (do NOT backdate DateTimeOriginal,
+                // otherwise Huawei Gallery sorts the newly exported photo back to the original old date!)
+                stampExportJpegExif(outPath, "SpektraLab Harmony · ${filmDisplayName}", "")
             }
             onDone(result[0], result[1], result[2], result[3], result[4])
         }

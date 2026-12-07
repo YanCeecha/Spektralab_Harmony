@@ -18,8 +18,8 @@
 ### 1.2 系统级多入口与相册闭环 `[P0]`
 - [x] **真机相册选图全场景支持**：`MediaBridge` 支持 `ohos.want.action.photoPicker` 单选与多选（`multipleselect`, 最多 9 张批量入卷）。
 - [x] **系统图库「分享 / 用其他应用打开」直达暗房**：已在 `entry/src/main/module.json5` 注册 `ohos.want.action.viewData` / `ohos.want.action.editData`（`scheme: file`, `utd: general.image`），`MainAbility.onCreate` / `onNewWant` 冷热启动直达暗房。
-- [x] **EXIF 拍摄信息解析与导出暗房签名**：`libspk_ohos_io.so` 解码时提取真实相机型号、焦距、光圈、快门、ISO、拍摄日期并显示在画布角标；导出 JPEG 时支持写入胶片签名与原始拍摄时间 EXIF（默认去定位 GPS）。
-- [x] **免权限相册保存**：通过 `showAssetsCreationDialog` 保存成品至相册，保存成功后震动并弹出悬浮暗房 Toast 提示。
+- [x] **EXIF 拍摄信息解析与导出暗房签名**：`libspk_ohos_io.so` 解码时提取真实相机型号、焦距、光圈、快门、ISO、拍摄日期并显示在画布角标；导出 JPEG 写入 `Software` 胶片配方签名且不回写旧拍摄日期（确保成片直接置顶系统图库时间轴，默认去定位 GPS），并校验 POSIX 分块拷贝真实写入字节数。
+- [x] **免权限相册保存**：通过 `showAssetsCreationDialog` + `OpenMode.READ_WRITE`（无 `O_CREAT`）+ `spk_ohos_copy_fd_to_fd` 稳定保存全分辨率成片至相册，Toast 展示真实写入体积与分辨率。
 
 ### 1.3 物理暗房触感反馈（Haptics） `[P1]`
 - [x] **线性马达机械刻度震动**：在 `libspk_ohos_io.so` 中通过 `libohvibrator.z.so` (`OH_Vibrator_PlayVibration`) 实现克制微震动（切卷、分屏过中线、滑块落点、撤销重做、导出完成）。
@@ -36,7 +36,9 @@
 - [x] **分屏卷帘对比（Split Wipe Before/After）**：支持「分屏」实时左右拖动对比原图与胶片，过中线带微震动反馈，保留「对比」按住看原图按钮。
 
 ### 2.2 视觉质感、胶片美学与微动效 `[P1]`
-- [x] **平滑缩放/位移动效与悬浮自动消失 Toast**：画布变换启用 `animationStart(AnimateParam)`，顶部悬浮胶囊 Toast 2.4 秒自动消失。
+- [x] **平滑缩放/位移动效、滑动子菜单与悬浮自动消失 Toast**：
+  - 5 个控制面板子菜单升级为**连续滑动琥珀胶囊 + 底部高亮滑条**（`240ms FastOutSlowIn`）与 **`Swiper` 横向滑动切换**（`260ms FastOutSlowIn`），支持点按与左右手势双向同步；
+  - 画布变换启用 `animationStart(AnimateParam)`，顶部悬浮胶囊 Toast 2.4 秒自动消失。
 - [x] **胶片品牌色带识别卡**：34 款经典胶片卡片升级为左置品牌乳剂色带（Kodak 金黄/琥珀、Fuji 翠绿、CineStill 霓虹红、Ektachrome 反转蓝、黑白银灰）+ `ISO` 徽标与工艺标签。
 - [ ] **后台实时胶片缩略图预览条（Filmstrip Preview）**：后台低分辨率（~240px）异步生成当前导入照片在热门胶片下的实时缩略图预览条。
 - [x] **RGB 分通道直方图模式**：`libspk_ohos_io.so` 单遍计算 Luma + R/G/B 64-bin 直方图，点击画布左下角直方图循环切换「LUMA 亮度 / RGB 三通道叠加 / 隐藏」（已在 nova 14 Pro 实机截图验收）。
@@ -48,10 +50,12 @@
 确保用户导入自己的真实手机/相机照片后，**快、稳、顺手、不怕丢失进度**。
 
 ### 3.1 真机性能与跟手度优化 `[P0]`
-- [x] **首次渲染预热与印相层极速加速**：
-  - 启动后台自动调用 `spk_warm_up("kodak_portra_400", "kodak_portra_endura")`（实机 `hilog` 验证 `true`，首帧耗时由 ~1900ms 降至 ~1360ms）；
-  - 切换相纸优先走上游 `spk_preview_stock_lut`（3D LUT 极速预览 `LUT ⚡`），随后自动补齐物理 `spk_reprint`；
-  - `RenderScheduler` 自动追踪 SHOOT 层签名指纹，调节印相参数时优先调用 `spk_reprint` 复用已缓存负片。
+- [x] **首次渲染预热、移动端 1120px 交互加速与瞬时取消**：
+  - 启动后台自动调用 `spk_warm_up("kodak_portra_400", "kodak_portra_endura")`；
+  - 移动端交互态启用上游原生 `preview_long_edge = 1120`（实机 12.6MP OnePlus 12 照片由 6432ms 降至 **430–624ms**，提速 **10×**；点击导出仍走全分辨率 `full` 档）；
+  - 接入无锁跨线程 `spk_cancel(session, NULL)`，新交互立即在 Vulkan 节点边界打断旧渲染，等待环严格按序列号同步不再提前消失；
+  - 切换相纸优先走 `spk_preview_stock_lut`（`LUT ⚡`），印相参数复用负片走 `spk_reprint`；
+  - 全面兼容 E-6 反转片直扫（自动关闭扫描仪白/黑场校正）、Overscan 齿孔边框导出（自动关闭 `striped` 与片门比例自适配）及自定义配方套用。
 - [ ] **真实大像素照片全场景压测与导出进度取消**：补齐 48MP/50MP HEIF 连续压测以及导出 `full` 档位时的 `spk_progress` 进度条与 `spk_cancel` 中途取消按钮。
 
 ### 3.2 构图裁剪与几何校正 `[P0]`

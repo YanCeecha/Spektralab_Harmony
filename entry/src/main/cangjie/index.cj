@@ -40,6 +40,7 @@ class EntryView {
     private let history: HistoryStack = HistoryStack()
     private let distributedSync: DistributedRecipeSync = DistributedRecipeSync()
     private let lightMeter: HardwareLightMeter = HardwareLightMeter()
+    private let tabSwiperController: SwiperController = SwiperController()
     private var params: FilmParams = FilmParams()
     private var renderedPixelMap: Option<PixelMap> = Option<PixelMap>.None
     private var originalPixelMap: Option<PixelMap> = Option<PixelMap>.None
@@ -109,8 +110,9 @@ class EntryView {
     @State var imageSizeText: String = ""
     @State var exifSummaryText: String = ""
 
-    // Navigation & filter state (0=胶片, 1=显影, 2=印相, 3=构图/边框, 4=配方/导出)
+    // Navigation & filter state (0=胶片, 1=显影, 2=印相, 3=构图, 4=配方/导出)
     @State var activeTab: Int64 = 0
+    @State var tabBarWidthVp: Float64 = 360.0
     @State var selectedCategory: String = "全部"
 
     // Reactive parameter mirrors for ArkUI controls
@@ -659,7 +661,9 @@ class EntryView {
         recordUndoPoint()
         let loaded = FilmParams.deserializeRecipe(recipe.payload)
         loaded.dateImprintText = this.params.dateImprintText
-        if (loaded.cropPreset != "原比例") {
+        if (loaded.overscanActive) {
+            loaded.applyOverscanGateCrop(loaded.overscanFormat, this.currentSourceWidth, this.currentSourceHeight)
+        } else if (loaded.cropPreset != "原比例") {
             loaded.applyCropAspect(loaded.cropPreset, this.currentSourceWidth, this.currentSourceHeight)
         }
         this.params = loaded
@@ -1587,35 +1591,74 @@ class EntryView {
 
     @Builder
     func buildTabHeader() {
-        Row {
-            buildTabButton("胶片", 0)
-            buildTabButton("显影", 1)
-            buildTabButton("印相", 2)
-            buildTabButton("构图", 3)
-            buildTabButton("配方/导出", 4)
+        Stack(alignContent: Alignment.Start) {
+            // Smoothly gliding amber capsule indicator behind the 5 tabs
+            Column {
+                Column {}
+                    .width(100.percent)
+                    .height(28)
+                    .backgroundColor(Color(DarkroomTheme.ACCENT_SOFT))
+                    .borderRadius(14)
+                Column {}
+                    .width(22)
+                    .height(2)
+                    .backgroundColor(Color(DarkroomTheme.ACCENT))
+                    .borderRadius(1)
+                    .margin(top: 2)
+            }
+            .width((this.tabBarWidthVp / 5.0 - 6.0).vp)
+            .alignItems(HorizontalAlign.Center)
+            .translate(x: (Float64(this.activeTab) * (this.tabBarWidthVp / 5.0) + 3.0).vp, y: 0.0.vp)
+            .animationStart(AnimateParam(duration: 240, curve: Curve.FastOutSlowIn))
+            .animationEnd()
+
+            // 5 evenly-spaced transparent tab labels
+            Row {
+                buildTabButton("胶片", 0)
+                buildTabButton("显影", 1)
+                buildTabButton("印相", 2)
+                buildTabButton("构图", 3)
+                buildTabButton("配方/导出", 4)
+            }
+            .width(100.percent)
+            .height(100.percent)
+            .alignItems(VerticalAlign.Center)
         }
         .width(100.percent)
-        .height(42)
+        .height(44)
         .padding(left: 6, right: 6)
         .backgroundColor(Color(DarkroomTheme.BG_PANEL))
-        .justifyContent(FlexAlign.SpaceAround)
-        .alignItems(VerticalAlign.Center)
+        .onAreaChange({ _: Area, newArea: Area =>
+            let w: Float64 = match (newArea.width) {
+                case v: Float64 => v
+                case _ => 360.0
+            }
+            if (w > 60.0) {
+                this.tabBarWidthVp = w - 12.0
+            }
+        })
     }
 
     @Builder
     func buildTabButton(label: String, idx: Int64) {
-        Button(label)
-            .fontSize(12)
-            .fontWeight(if (this.activeTab == idx) { FontWeight.Bold } else { FontWeight.Normal })
-            .fontColor(Color(if (this.activeTab == idx) { DarkroomTheme.ACCENT } else { DarkroomTheme.TEXT_SECONDARY }))
-            .backgroundColor(Color(if (this.activeTab == idx) { DarkroomTheme.ACCENT_SOFT } else { DarkroomTheme.BG_PANEL }))
-            .borderRadius(14)
-            .height(30)
-            .padding(left: 10, right: 10)
-            .onClick({ _ =>
+        Column {
+            Text(label)
+                .fontSize(12)
+                .fontWeight(if (this.activeTab == idx) { FontWeight.Bold } else { FontWeight.Normal })
+                .fontColor(Color(if (this.activeTab == idx) { DarkroomTheme.ACCENT } else { DarkroomTheme.TEXT_SECONDARY }))
+                .animationStart(AnimateParam(duration: 200, curve: Curve.EaseInOut))
+                .animationEnd()
+        }
+        .layoutWeight(1)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .onClick({ _ =>
+            if (this.activeTab != idx) {
                 triggerHapticTick(6)
                 this.activeTab = idx
-            })
+            }
+        })
     }
 
     @Builder
@@ -2349,41 +2392,48 @@ class EntryView {
                     })
             }
 
-            Row {
-                Text("扫描仪白场校正")
-                    .fontSize(12)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                Toggle(ToggleType.Switch, isOn: this.scannerWhiteCorr)
-                    .selectedColor(Color(DarkroomTheme.ACCENT))
-                    .onChange({ isOn: Bool =>
-                        triggerHapticTick(8)
-                        this.recordUndoPoint()
-                        this.scannerWhiteCorr = isOn
-                        this.params.scannerWhiteCorrection = isOn
-                        this.triggerRender(true)
-                    })
-            }
-            .width(100.percent)
-            .justifyContent(FlexAlign.SpaceBetween)
-            .margin(top: 6)
+            if (!StockCatalog.isSlideFilm(this.filmStockId)) {
+                Row {
+                    Text("扫描仪白场校正")
+                        .fontSize(12)
+                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    Toggle(ToggleType.Switch, isOn: this.scannerWhiteCorr)
+                        .selectedColor(Color(DarkroomTheme.ACCENT))
+                        .onChange({ isOn: Bool =>
+                            triggerHapticTick(8)
+                            this.recordUndoPoint()
+                            this.scannerWhiteCorr = isOn
+                            this.params.scannerWhiteCorrection = isOn
+                            this.triggerRender(true)
+                        })
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .margin(top: 6)
 
-            Row {
-                Text("扫描仪黑场校正")
-                    .fontSize(12)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                Toggle(ToggleType.Switch, isOn: this.scannerBlackCorr)
-                    .selectedColor(Color(DarkroomTheme.ACCENT))
-                    .onChange({ isOn: Bool =>
-                        triggerHapticTick(8)
-                        this.recordUndoPoint()
-                        this.scannerBlackCorr = isOn
-                        this.params.scannerBlackCorrection = isOn
-                        this.triggerRender(true)
-                    })
+                Row {
+                    Text("扫描仪黑场校正")
+                        .fontSize(12)
+                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    Toggle(ToggleType.Switch, isOn: this.scannerBlackCorr)
+                        .selectedColor(Color(DarkroomTheme.ACCENT))
+                        .onChange({ isOn: Bool =>
+                            triggerHapticTick(8)
+                            this.recordUndoPoint()
+                            this.scannerBlackCorr = isOn
+                            this.params.scannerBlackCorrection = isOn
+                            this.triggerRender(true)
+                        })
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .margin(top: 6)
+            } else {
+                Text("当前为 E-6 反转片直扫模式，自动保留原生反转片反差与正片色彩。")
+                    .fontSize(10)
+                    .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                    .margin(top: 8)
             }
-            .width(100.percent)
-            .justifyContent(FlexAlign.SpaceBetween)
-            .margin(top: 6)
         }
         .alignItems(HorizontalAlign.Start)
         .width(100.percent)
@@ -2411,6 +2461,11 @@ class EntryView {
                             .onClick({ _ =>
                                 triggerHapticTick(8)
                                 this.recordUndoPoint()
+                                if (this.overscanActive) {
+                                    this.overscanActive = false
+                                    this.params.overscanActive = false
+                                    this.showToast("已切换自定义画幅，自动关闭齿孔片门边框")
+                                }
                                 this.params.applyCropAspect(preset, this.currentSourceWidth, this.currentSourceHeight)
                                 this.cropPreset = preset
                                 this.triggerRender(true)
@@ -2457,6 +2512,12 @@ class EntryView {
                         this.recordUndoPoint()
                         this.quarterTurns = (this.quarterTurns + 1) % 4
                         this.params.geometryQuarterTurns = this.quarterTurns
+                        if (this.overscanActive) {
+                            let isOddTurn = (this.quarterTurns % 2 == 1)
+                            let effW = if (isOddTurn) { this.currentSourceHeight } else { this.currentSourceWidth }
+                            let effH = if (isOddTurn) { this.currentSourceWidth } else { this.currentSourceHeight }
+                            this.params.applyOverscanGateCrop(this.overscanFormat, effW, effH)
+                        }
                         this.triggerRender(true)
                     })
 
@@ -2838,7 +2899,7 @@ class EntryView {
                         .margin(bottom: 6)
 
                     Row {
-                        Text("写入胶片与拍摄时间 EXIF (去定位)")
+                        Text("写入胶片配方 EXIF 签名 (去定位 · 按导出时间置顶相册)")
                             .fontSize(11)
                             .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
                         Toggle(ToggleType.Switch, isOn: this.exportKeepExif)
@@ -2997,25 +3058,81 @@ class EntryView {
         Column {
             buildTabHeader()
 
-            Scroll {
-                Column {
-                    if (this.activeTab == 0) {
+            // Smooth horizontal sliding Swiper synced with the gliding amber tab pill!
+            Swiper(controller: this.tabSwiperController) {
+                Scroll {
+                    Column {
                         buildFilmTab()
-                    } else if (this.activeTab == 1) {
+                    }
+                    .padding(left: 14, right: 14, top: 10, bottom: this.bottomInsetVp + 18.0)
+                    .width(100.percent)
+                }
+                .scrollable(ScrollDirection.Vertical)
+                .scrollBar(BarState.Auto)
+                .width(100.percent)
+                .height(100.percent)
+
+                Scroll {
+                    Column {
                         buildDevelopTab()
-                    } else if (this.activeTab == 2) {
+                    }
+                    .padding(left: 14, right: 14, top: 10, bottom: this.bottomInsetVp + 18.0)
+                    .width(100.percent)
+                }
+                .scrollable(ScrollDirection.Vertical)
+                .scrollBar(BarState.Auto)
+                .width(100.percent)
+                .height(100.percent)
+
+                Scroll {
+                    Column {
                         buildPrintTab()
-                    } else if (this.activeTab == 3) {
+                    }
+                    .padding(left: 14, right: 14, top: 10, bottom: this.bottomInsetVp + 18.0)
+                    .width(100.percent)
+                }
+                .scrollable(ScrollDirection.Vertical)
+                .scrollBar(BarState.Auto)
+                .width(100.percent)
+                .height(100.percent)
+
+                Scroll {
+                    Column {
                         buildGeometryAndBorderTab()
-                    } else {
+                    }
+                    .padding(left: 14, right: 14, top: 10, bottom: this.bottomInsetVp + 18.0)
+                    .width(100.percent)
+                }
+                .scrollable(ScrollDirection.Vertical)
+                .scrollBar(BarState.Auto)
+                .width(100.percent)
+                .height(100.percent)
+
+                Scroll {
+                    Column {
                         buildRecipesAndExportTab()
                     }
+                    .padding(left: 14, right: 14, top: 10, bottom: this.bottomInsetVp + 18.0)
+                    .width(100.percent)
                 }
-                .padding(left: 14, right: 14, top: 10, bottom: this.bottomInsetVp + 18.0)
+                .scrollable(ScrollDirection.Vertical)
+                .scrollBar(BarState.Auto)
                 .width(100.percent)
+                .height(100.percent)
             }
-            .scrollable(ScrollDirection.Vertical)
-            .scrollBar(BarState.Auto)
+            .index(UInt32(this.activeTab))
+            .loop(false)
+            .indicator(false)
+            .duration(260)
+            .curve(Curve.FastOutSlowIn)
+            .cachedCount(2)
+            .onChange({ idx: Int32 =>
+                let nextIdx = Int64(idx)
+                if (this.activeTab != nextIdx) {
+                    triggerHapticTick(6)
+                    this.activeTab = nextIdx
+                }
+            })
             .layoutWeight(1)
             .width(100.percent)
         }
