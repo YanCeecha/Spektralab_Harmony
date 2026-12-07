@@ -295,7 +295,7 @@ public class FilmParams {
 
     // Fingerprint of SHOOT-layer parameters; if unchanged, upstream spk_reprint can reuse cached negative!
     public func shootLayerSignature(forceStriped: Bool): String {
-        let useStriped = this.striped || forceStriped
+        let useStriped = (this.striped || forceStriped) && !this.overscanActive
         return "${this.filmStock}|${this.filmFormatMm}|${this.autoExposure}|${this.exposureCompensationEv}|" +
             "${this.densityCurveGamma}|${this.geometryCropX}|${this.geometryCropY}|${this.geometryCropW}|" +
             "${this.geometryCropH}|${this.geometryRotationDeg}|${this.geometryQuarterTurns}|" +

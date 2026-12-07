@@ -454,6 +454,8 @@ class EntryView {
                 if (this.params.overscanActive) {
                     this.params.applyOverscanGateCrop(this.params.overscanFormat, res.width, res.height)
                     this.cropPreset = this.params.overscanFormat
+                } else if (this.params.cropPreset != "原比例") {
+                    this.params.applyCropAspect(this.params.cropPreset, res.width, res.height)
                 }
                 this.currentExifDate = res.exifDate
                 if (!res.exifDate.isEmpty()) {

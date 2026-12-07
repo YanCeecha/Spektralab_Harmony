@@ -110,7 +110,13 @@ public class RenderScheduler {
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
-        let json = params.toWireJson(forceStripedOnMobile)
+        let renderParams = params.clone()
+        if (renderParams.overscanActive) {
+            renderParams.applyOverscanGateCrop(renderParams.overscanFormat, 1280, 800)
+        } else if (renderParams.cropPreset != "原比例") {
+            renderParams.applyCropAspect(renderParams.cropPreset, 1280, 800)
+        }
+        let json = renderParams.toWireJson(forceStripedOnMobile)
         pendingSeq.fetchAdd(1)
         host.cancelSession()
         spawn {
@@ -122,7 +128,15 @@ public class RenderScheduler {
             }
             onOpened(res)
             if (res.ok) {
-                scheduleRender(params, "live", 0, onRendered, onError)
+                if (renderParams.overscanActive) {
+                    renderParams.applyOverscanGateCrop(renderParams.overscanFormat, res.width, res.height)
+                } else if (renderParams.cropPreset != "原比例") {
+                    renderParams.applyCropAspect(renderParams.cropPreset, res.width, res.height)
+                }
+                if (!res.exifDate.isEmpty()) {
+                    renderParams.dateImprintText = FilmParams.formatExifDateToQuartz(res.exifDate)
+                }
+                scheduleRender(renderParams, "live", 0, onRendered, onError)
             } else {
                 onError(res.message)
             }
@@ -136,7 +150,8 @@ public class RenderScheduler {
         onRendered: (RenderUpdate) -> Unit,
         onError: (String) -> Unit
     ): Unit {
-        let json = params.toWireJson(forceStripedOnMobile)
+        let renderParams = params.clone()
+        let json = renderParams.toWireJson(forceStripedOnMobile)
         pendingSeq.fetchAdd(1)
         host.cancelSession()
         spawn {
@@ -157,7 +172,15 @@ public class RenderScheduler {
                 case Some(res) =>
                     onOpened(res)
                     if (res.ok) {
-                        scheduleRender(params, "live", 0, onRendered, onError)
+                        if (renderParams.overscanActive) {
+                            renderParams.applyOverscanGateCrop(renderParams.overscanFormat, res.width, res.height)
+                        } else if (renderParams.cropPreset != "原比例") {
+                            renderParams.applyCropAspect(renderParams.cropPreset, res.width, res.height)
+                        }
+                        if (!res.exifDate.isEmpty()) {
+                            renderParams.dateImprintText = FilmParams.formatExifDateToQuartz(res.exifDate)
+                        }
+                        scheduleRender(renderParams, "live", 0, onRendered, onError)
                     } else {
                         onError(res.message)
                     }
@@ -415,9 +438,9 @@ public class RenderScheduler {
                 }
             }
             if (result[0] && keepExif && mime == "image/jpeg") {
-                // Stamp SpektraLab film metadata into Software tag ONLY (do NOT backdate DateTimeOriginal,
-                // otherwise Huawei Gallery sorts the newly exported photo back to the original old date!)
-                stampExportJpegExif(outPath, "SpektraLab Harmony · ${filmDisplayName}", "")
+                // Stamp SpektraLab film metadata into Software tag ONLY (strict 7-bit ASCII for EXIF 0x0131;
+                // do NOT backdate DateTimeOriginal so Huawei Gallery keeps the export at the top!)
+                stampExportJpegExif(outPath, "SpektraLab Harmony - ${filmDisplayName}", "")
             }
             onDone(result[0], result[1], result[2], result[3], result[4])
         }
