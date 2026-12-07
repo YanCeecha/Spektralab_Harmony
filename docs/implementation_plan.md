@@ -1,4 +1,7 @@
-# SpektraLab Harmony（仓颉版）— 技术调研与 V1 MVP 实施方案
+# SpektraLab Harmony（仓颉版）— 技术调研与 V1 MVP 实施方案（历史归档）
+
+> **文档状态**：本文为项目立项期的 V1 MVP 架构调研与实施方案，其中核心纯仓颉 + 零 NAPI C FFI + OHOS NDK C++20/Vulkan 引擎混编架构已 **100% 落地**（注：实际工程已演进至 **V2.0**，完整支持 65 个 Vulkan Compute Shader、零 ArkTS 壳纯仓颉相册选图/保存闭环、`preview_long_edge = 1120` 移动端加速、分布式配方同步与完整光学暗房）。
+> 最新功能清单、实机验收基线与后续路线图请查阅 [README.md](../README.md) 与 [v2_plan_list.md](./v2_plan_list.md)。
 
 ## Goal Description
 

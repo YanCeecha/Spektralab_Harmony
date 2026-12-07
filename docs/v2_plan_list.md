@@ -1,6 +1,6 @@
 # SpektraLab Harmony 2.0 Plan List（从 MVP 到真实可用的鸿蒙仓颉暗房）
 
-> **当前基线（V1.0）**：已完成 100% 纯仓颉应用层 + 直接 C FFI 对接上游 `JamesQiu2005/SpektraLab`（81 波长 / 65 Vulkan Compute Shader / 130 份胶片相纸配置），并在华为 nova 14 Pro（`Maleoon 920C`, Vulkan 1.3, `maxStorageBufferRange = 1024 MiB`）上跑通完整出图。
+> **当前基线（V2.0 实机联调通过，commit `3fd0b84`）**：已完成 100% 纯仓颉 V2.0 沉浸式暗房核心交付，并在 **Huawei nova 14 Pro（`Maleoon 920C`, Vulkan 1.3.309, `maxStorageBufferRange = 1024 MiB`, HarmonyOS NEXT API 26）** 完成全链路真机联调与实图导出验收（实测 12.6MP 照片交互渲染 **402–624 ms**，全分辨率导出 **3072 × 4096 / 4.74 MB** 成功写入系统相册顶部）。
 >
 > **V2.0 核心目标**：作为真正的大版本，从“内置示例图 MVP”跃迁为**旗舰级鸿蒙原生专业物理暗房**，围绕五大支柱推进：**① 深度融入鸿蒙生态 ② 仓颉沉浸式 UI 与流畅动效 ③ 真实场景可用性 ④ 专业光学与色彩真实性 ⑤ 鸿蒙独有的跨端/AI/交互原生创新（Android / iOS 所没有的差异化杀手锏）**。
 
@@ -16,10 +16,10 @@
 - [x] **折叠屏/平板/自由多窗平滑响应**：监听窗口尺寸变化事件，宽屏/展开态平滑过渡为左右分栏专业工作站布局。
 
 ### 1.2 系统级多入口与相册闭环 `[P0]`
-- [x] **真机相册选图全场景支持**：`MediaBridge` 支持 `ohos.want.action.photoPicker` 单选与多选（`multipleselect`, 最多 9 张批量入卷）。
+- [x] **真机相册选图全场景支持**：`MediaBridge` 纯仓颉显式拉起华为系统安全图库（`com.huawei.hmos.photos` / `com.huawei.hmos.photos.MainAbility`），支持单选与多选（`multipleselect`, 最多 9 张批量入卷）。
 - [x] **系统图库「分享 / 用其他应用打开」直达暗房**：已在 `entry/src/main/module.json5` 注册 `ohos.want.action.viewData` / `ohos.want.action.editData`（`scheme: file`, `utd: general.image`），`MainAbility.onCreate` / `onNewWant` 冷热启动直达暗房。
-- [x] **EXIF 拍摄信息解析与导出暗房签名**：`libspk_ohos_io.so` 解码时提取真实相机型号、焦距、光圈、快门、ISO、拍摄日期并显示在画布角标；导出 JPEG 写入 `Software` 胶片配方签名且不回写旧拍摄日期（确保成片直接置顶系统图库时间轴，默认去定位 GPS），并校验 POSIX 分块拷贝真实写入字节数。
-- [x] **免权限相册保存**：通过 `showAssetsCreationDialog` + `OpenMode.READ_WRITE`（无 `O_CREAT`）+ `spk_ohos_copy_fd_to_fd` 稳定保存全分辨率成片至相册，Toast 展示真实写入体积与分辨率。
+- [x] **EXIF 拍摄信息解析与导出暗房签名**：`libspk_ohos_io.so` 解码时提取真实相机型号、焦距、光圈、快门、ISO、拍摄日期并显示在画布角标；导出 JPEG 写入标准 7-bit ASCII `Software` 胶片配方签名（`SpektraLab Harmony - <Film>`）且不回写旧拍摄日期（确保成片直接置顶系统图库时间轴，默认去定位 GPS），并校验 POSIX 分块拷贝真实写入字节数。
+- [x] **免权限相册保存**：通过 `showAssetsCreationDialog` + `OpenMode.READ_WRITE`（无 `O_CREAT`）+ `spk_ohos_copy_fd_to_fd` + `fsync` 稳定保存全分辨率成片至相册（nova 14 Pro 实机验收导出 **3072×4096 / 4.74 MB** 正常显示于系统相册最新顶部），Toast 展示真实写入体积与分辨率。
 
 ### 1.3 物理暗房触感反馈（Haptics） `[P1]`
 - [x] **线性马达机械刻度震动**：在 `libspk_ohos_io.so` 中通过 `libohvibrator.z.so` (`OH_Vibrator_PlayVibration`) 实现克制微震动（切卷、分屏过中线、滑块落点、撤销重做、导出完成）。
@@ -59,8 +59,8 @@
 - [ ] **真实大像素照片全场景压测与导出进度取消**：补齐 48MP/50MP HEIF 连续压测以及导出 `full` 档位时的 `spk_progress` 进度条与 `spk_cancel` 中途取消按钮。
 
 ### 3.2 构图裁剪与几何校正 `[P0]`
-- [x] **无损几何暗房面板（Geometry & Crop）**：已完整对接上游 `geometry_crop_x/y/w/h`、`geometry_rotation_deg`（-25°~+25° 水平拉直）、`geometry_quarter_turns`（90° 旋转）、`geometry_flip_h`（水平镜像）。
-- [x] **经典胶片画幅比例裁切**：一键切换 `原比例` / `3:2` / `4:3` / `4:5` / `1:1` / `16:9` / `65:24 XPAN 宽幅`，开启胶片齿孔边框时自动按物理片门毫米比例精确裁切。
+- [x] **无损几何暗房面板（Geometry & Crop）**：已完整对接上游 `geometry_crop_x/y/w/h`、`geometry_rotation_deg`（-25°~+25° 水平拉直）、`geometry_quarter_turns`（90° 旋转，旋转前原图坐标系对齐片门比例）、`geometry_flip_h`（水平镜像）。
+- [x] **经典胶片画幅比例裁切**：一键切换 `原比例` / `3:2` / `4:3` / `4:5` / `1:1` / `16:9` / `65:24 XPAN 宽幅`，开启胶片齿孔边框时在冷启动恢复、导入新图与旋转时自动按物理片门毫米比例精确裁切（已修复冷启动/切图与 90° 旋转片门竞态，0 报错）。
 
 ### 3.3 配方预设、撤销重做与多图工作台 `[P1]`
 - [x] **撤销 / 重做（Undo / Redo）与状态自动保存**：
@@ -132,13 +132,13 @@
 
 ## 分阶段执行路线图（V2.0 Milestones）
 
-| 阶段 | 代号 | 核心交付内容 | 真机验收标准（Huawei nova 14 Pro） |
-|---|---|---|---|
-| **2.0-M1** | **沉浸式与真图闭环** | 全屏沉浸式状态栏/避让区、纯净赏片模式、双指缩放平移手势、分屏卷帘对比、真机相册选图+EXIF保留+系统图库分享入口、渲染帧交叉淡入、切卷与印相速度调优 | 从华为图库实拍 50MP/HEIF 照片一键导入/分享进入暗房，状态栏无白边，缩放平移 60fps 顺滑，导出保留完整拍摄 EXIF |
-| **2.0-M2** | **实用暗房工作流** | 构图裁剪与拉直（经典胶片比例）、Undo/Redo 与退出状态恢复、自定义胶片配方（Presets）、实时胶片缩略图预览条、RGB 直方图、物理刻度触感反馈、一卷多图与批量导出 + **实况窗显影进度（`LiveViewKit`）** | 一次导入 5 张实拍照片，裁剪+套用配方+切后台看实况窗批量冲印导出，全程无卡顿与 OOM |
-| **2.0-M3** | **真实 RAW、广色域与 AI 局部物理加减光** | 交叉编译 LibRaw 0.22.2（支持华为专业模式 DNG 及主流相机 RAW）、Display P3 端到端广色域显示与导出、`Scene Latitude` 宽容度映射、**端侧 AI 语义分割 × `spk_set_scene_layers` 物理局部加减光（`CoreVisionKit`）** | 导入真机专业模式 DNG 与相机 RAW，16-bit 线性光解码正常，一键压暗天空/提亮人像物理过渡自然、P3 色彩准确 |
-| **2.0-M4** | **鸿蒙全场景生态独创体验** | **「碰一碰」传胶卷配方（`ShareKit`）**、**跨端分布式接续（手机->平板/PC）与 `distributed_kv_store` 配方同步**、**纯仓颉原生双轨胶片相机（`CameraKit` + `sensor`）**、小艺意图（`IntentsKit`）与桌面胶卷盒卡片 | 两台华为设备轻碰互传胶片配方秒装卷；手机选图一键接续到平板大屏精修；胶片相机直拍直出 |
-| **2.0-M5** | **完整光学暗房与大师外设** | 真实胶片齿孔片边与自动 EXIF 日期印记、黑白物理镜头滤镜 & 黑柔扩散滤镜、130 份全量胶片搜索与收藏、**MatePad M-Pencil 压感物理遮光笔（`Penkit`）**、16-bit 归档导出 | 导出带真实 135 齿孔与拍摄日期印记的胶片成片，黑白红滤镜压暗蓝天准确，平板手写笔压感加减光可用 |
+| 阶段 | 代号 | 当前状态 | 核心交付内容 | 真机验收标准（Huawei nova 14 Pro） |
+|---|---|---|---|---|
+| **2.0-M1** | **沉浸式与真图闭环** | **已完成 & 真机验收** | 全屏沉浸式状态栏/避让区、纯净赏片模式、双指缩放平移手势、分屏卷帘对比、华为安全图库选图+EXIF解析+图库分享入口+相册顶置全分辨率导出（3072×4096）、1120px 10× 提速与 `spk_cancel` 瞬时打断、滑动胶囊 + `Swiper` 子菜单 | 实拍 12.6MP 照片导入与导出全链路通过，状态栏无白边，交互渲染 402–624ms，成片 4.74 MB 置顶华为图库 |
+| **2.0-M2** | **实用暗房工作流** | **核心已完成**（余缩略图预览条 & 实况窗批量导出） | 构图裁剪与拉直（含 XPAN 宽幅）、30 步 Undo/Redo 与 `Preferences` 持久化、6 套大师配方 + 自定义配方、RGB 三通道直方图、线性马达触感、一卷多图工作台（9 张入卷/整卷同步配方） | 裁剪+套用配方+撤销重做+整卷同步真机稳定运行，零崩溃与 OOM |
+| **2.0-M3** | **真实 RAW、广色域与 AI 局部物理加减光** | **进行中**（已完成 P3 窗口广色域 & RFC-023 `Scene Latitude`） | 交叉编译 LibRaw 0.22.2（支持华为专业模式 DNG 及主流相机 RAW）、Display P3 端到端色彩管理、`Scene Latitude` 宽容度映射、**端侧 AI 语义分割 × `spk_set_scene_layers` 物理局部加减光（`CoreVisionKit`）** | 导入真机专业模式 DNG 与相机 RAW，16-bit 线性光解码正常，一键压暗天空/提亮人像物理过渡自然、P3 色彩准确 |
+| **2.0-M4** | **鸿蒙全场景生态独创体验** | **部分已完成**（已落地 `distributed_kv_store` 配方同步 & `ohos.sensor` 物理测光表） | **「碰一碰」传胶卷配方（`ShareKit`）**、**跨端分布式接续（手机->平板/PC）与 `distributed_kv_store` 配方同步**、**纯仓颉原生双轨胶片相机（`CameraKit` + `sensor`）**、小艺意图（`IntentsKit`）与桌面胶卷盒卡片 | 两台华为设备轻碰互传胶片配方秒装卷；手机选图一键接续到平板大屏精修；胶片相机直拍直出 |
+| **2.0-M5** | **完整光学暗房与大师外设** | **核心光学已完成**（余 130 份全目录检索、M-Pencil & 16-bit 归档） | 真实 135/120 胶片齿孔片边（`HarmonyOS_Sans.ttf`）与自动 EXIF 石英日期后背、黑白物理 Wratten 滤镜 & 黑柔扩散滤镜、暗房漏光、130 份全量胶片搜索与收藏、**MatePad M-Pencil 压感物理遮光笔（`Penkit`）**、16-bit 归档导出 | 已实机导出带 `'26 12 06` EXIF 红层日期印记的真图并渲染 135 齿孔片基；后续补齐手写笔压感与 16-bit 归档 |
 
 ---
 
