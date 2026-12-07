@@ -2512,12 +2512,6 @@ class EntryView {
                         this.recordUndoPoint()
                         this.quarterTurns = (this.quarterTurns + 1) % 4
                         this.params.geometryQuarterTurns = this.quarterTurns
-                        if (this.overscanActive) {
-                            let isOddTurn = (this.quarterTurns % 2 == 1)
-                            let effW = if (isOddTurn) { this.currentSourceHeight } else { this.currentSourceWidth }
-                            let effH = if (isOddTurn) { this.currentSourceWidth } else { this.currentSourceHeight }
-                            this.params.applyOverscanGateCrop(this.overscanFormat, effW, effH)
-                        }
                         this.triggerRender(true)
                     })
 
