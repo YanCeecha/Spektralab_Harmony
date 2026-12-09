@@ -33,12 +33,14 @@ public class RenderScheduler {
     private var pendingParamsJson: String = ""
     private var pendingShootSig: String = ""
     private var pendingTier: String = "live"
+    private var pendingOutputColorSpace: String = "sRGB"
     private var pendingPreferReprint: Bool = false
     private var pendingCoalesceMs: Int64 = 0
     private var hasPendingWork: Bool = false
     private var workerRunning: Bool = false
     private var lastRenderedShootSig: String = ""
     private var lastRenderedTier: String = ""
+    private var lastOutputColorSpace: String = "sRGB"
     private var resourcesDir: String = ""
     private var vulkanInfo: VulkanDiagnostics = probeVulkanDevice()
     private var forceStripedOnMobile: Bool = false
@@ -116,18 +118,25 @@ public class RenderScheduler {
         } else if (renderParams.cropPreset != "原比例") {
             renderParams.applyCropAspect(renderParams.cropPreset, 1280, 800)
         }
-        let json = renderParams.toWireJson(forceStripedOnMobile)
+        let dstIsP3 = (renderParams.outputColorSpace == "Display P3")
+        lastOutputColorSpace = renderParams.outputColorSpace
         pendingSeq.fetchAdd(1)
         host.cancelSession()
         spawn {
             var res = DecodedPhotoResult.fail("Engine busy")
             synchronized(engineMutex) {
-                res = host.openSampleImage(1280, 800, json)
+                res = host.openSampleImage(1280, 800, dstIsP3, { inCs: String, isLin: Bool =>
+                    renderParams.inputColorSpace = inCs
+                    renderParams.inputCctfDecoding = !isLin
+                    return renderParams.toWireJson(forceStripedOnMobile)
+                })
                 lastRenderedShootSig = ""
                 lastRenderedTier = ""
             }
             onOpened(res)
             if (res.ok) {
+                renderParams.inputColorSpace = res.inputColorSpace
+                renderParams.inputCctfDecoding = !res.inputIsLinear
                 if (renderParams.overscanActive) {
                     renderParams.applyOverscanGateCrop(renderParams.overscanFormat, res.width, res.height)
                 } else if (renderParams.cropPreset != "原比例") {
@@ -151,7 +160,8 @@ public class RenderScheduler {
         onError: (String) -> Unit
     ): Unit {
         let renderParams = params.clone()
-        let json = renderParams.toWireJson(forceStripedOnMobile)
+        let dstIsP3 = (renderParams.outputColorSpace == "Display P3")
+        lastOutputColorSpace = renderParams.outputColorSpace
         pendingSeq.fetchAdd(1)
         host.cancelSession()
         spawn {
@@ -162,7 +172,11 @@ public class RenderScheduler {
             }
             let openedOpt = MediaBridge.withReadOnlyFd(uri, { fd: Int32 =>
                 synchronized(engineMutex) {
-                    let r = host.openImageFromFd(fd, decodeCap, json)
+                    let r = host.openImageFromFd(fd, decodeCap, dstIsP3, { inCs: String, isLin: Bool =>
+                        renderParams.inputColorSpace = inCs
+                        renderParams.inputCctfDecoding = !isLin
+                        return renderParams.toWireJson(forceStripedOnMobile)
+                    })
                     lastRenderedShootSig = ""
                     lastRenderedTier = ""
                     return r
@@ -172,6 +186,8 @@ public class RenderScheduler {
                 case Some(res) =>
                     onOpened(res)
                     if (res.ok) {
+                        renderParams.inputColorSpace = res.inputColorSpace
+                        renderParams.inputCctfDecoding = !res.inputIsLinear
                         if (renderParams.overscanActive) {
                             renderParams.applyOverscanGateCrop(renderParams.overscanFormat, res.width, res.height)
                         } else if (renderParams.cropPreset != "原比例") {
@@ -185,7 +201,7 @@ public class RenderScheduler {
                         onError(res.message)
                     }
                 case None =>
-                    let failRes = DecodedPhotoResult.fail("无法打开所选相册文件")
+                    let failRes = DecodedPhotoResult.fail("无法打开所选相册或 RAW 文件")
                     onOpened(failRes)
                     onError(failRes.message)
             }
@@ -202,6 +218,7 @@ public class RenderScheduler {
     ): Unit {
         let json = params.toWireJson(forceStripedOnMobile)
         let shootSig = params.shootLayerSignature(forceStripedOnMobile)
+        let outCs = params.outputColorSpace
         let allowReprint = !params.scanFilm
         pendingSeq.fetchAdd(1)
         var shouldStartWorker = false
@@ -211,6 +228,7 @@ public class RenderScheduler {
             pendingParamsJson = json
             pendingShootSig = shootSig
             pendingTier = tier
+            pendingOutputColorSpace = outCs
             pendingPreferReprint = allowReprint
             pendingCoalesceMs = coalesceMs
             hasPendingWork = true
@@ -279,7 +297,7 @@ public class RenderScheduler {
                     let (s, _) = host.setParams("{\"scene_latitude_active\":false}")
                     okOff = s
                     if (s) {
-                        let (rok, _, f) = host.renderTier("live")
+                        let (rok, _, f) = host.renderTier("live", outputColorSpace: lastOutputColorSpace)
                         if (rok) {
                             frameOpt = f
                         }
@@ -308,7 +326,7 @@ public class RenderScheduler {
                             if (okSet) {
                                 ok = true
                                 summary = "已按当前胶片特性曲线完成高光/暗部物理宽容度保护"
-                                let (rok, _, f) = host.renderTier("live")
+                                let (rok, _, f) = host.renderTier("live", outputColorSpace: lastOutputColorSpace)
                                 if (rok) {
                                     frameOpt = f
                                 }
@@ -398,7 +416,7 @@ public class RenderScheduler {
                 ok = s
                 reply = r
                 if (ok) {
-                    let (rok, _, f) = host.renderTier("live", preferReprint: true)
+                    let (rok, _, f) = host.renderTier("live", preferReprint: true, outputColorSpace: lastOutputColorSpace)
                     if (rok) {
                         frameOpt = f
                     }
@@ -425,6 +443,7 @@ public class RenderScheduler {
         let fullJson = params.toWireJson(true)
         let mime = params.exportFormat
         let quality = params.exportQuality
+        let outCs = params.outputColorSpace
         let keepExif = params.exportKeepExif
         host.cancelSession()
         spawn {
@@ -434,7 +453,7 @@ public class RenderScheduler {
                 if (!okSet) {
                     result = (false, errSet, UInt32(0), UInt32(0), 0.0)
                 } else {
-                    result = host.exportFullToPath(outPath, mime, quality)
+                    result = host.exportFullToPath(outPath, mime, quality, outCs)
                 }
             }
             if (result[0] && keepExif && mime == "image/jpeg") {
@@ -467,6 +486,7 @@ public class RenderScheduler {
             var json = ""
             var shootSig = ""
             var tier = "live"
+            var outCs = "sRGB"
             var allowReprint = false
             var coalesceMs: Int64 = 0
             var seq: Int64 = 0
@@ -478,6 +498,7 @@ public class RenderScheduler {
                 json = pendingParamsJson
                 shootSig = pendingShootSig
                 tier = pendingTier
+                outCs = pendingOutputColorSpace
                 allowReprint = pendingPreferReprint
                 coalesceMs = pendingCoalesceMs
                 seq = pendingSeq.load()
@@ -504,13 +525,14 @@ public class RenderScheduler {
                     } else {
                         let canFastReprint = allowReprint && !lastRenderedShootSig.isEmpty() &&
                             (shootSig == lastRenderedShootSig) && (tier == lastRenderedTier)
-                        let (okR, msgR, fOpt) = host.renderTier(tier, preferReprint: canFastReprint)
+                        let (okR, msgR, fOpt) = host.renderTier(tier, preferReprint: canFastReprint, outputColorSpace: outCs)
                         renderOk = okR
                         errMsg = msgR
                         frameOpt = fOpt
                         if (renderOk) {
                             lastRenderedShootSig = shootSig
                             lastRenderedTier = tier
+                            lastOutputColorSpace = outCs
                         }
                     }
                 }

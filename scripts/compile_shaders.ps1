@@ -153,6 +153,15 @@ if (Test-Path $licenseDir) {
     }
 }
 
+# Copy LibRaw LGPL-2.1 license & copyright notices if LibRaw 0.22.2 is extracted
+$librawDir = Join-Path $RepoRoot "tools\deps\LibRaw-0.22.2"
+if (Test-Path (Join-Path $librawDir "LICENSE.LGPL")) {
+    Copy-Item -Path (Join-Path $librawDir "LICENSE.LGPL") -Destination (Join-Path $rawLicenseDir "LIBRAW_LICENSE.LGPL") -Force
+}
+if (Test-Path (Join-Path $librawDir "COPYRIGHT")) {
+    Copy-Item -Path (Join-Path $librawDir "COPYRIGHT") -Destination (Join-Path $rawLicenseDir "LIBRAW_COPYRIGHT") -Force
+}
+
 # Stage shaders into tools/shader_compat with glslang 16+ compat macro for spk_global_index
 $CompatDir = Join-Path $RepoRoot "tools\shader_compat"
 New-Item -ItemType Directory -Force -Path $CompatDir | Out-Null

@@ -31,6 +31,7 @@ import ohos_app_cangjie_entry.core.StockCatalog
 import ohos_app_cangjie_entry.core.StockOption
 import ohos_app_cangjie_entry.ffi.DecodedPhotoResult
 import ohos_app_cangjie_entry.ffi.VulkanDiagnostics
+import ohos_app_cangjie_entry.ffi.getLibRawVersion
 import ohos_app_cangjie_entry.ffi.triggerHapticTick
 
 @Entry
@@ -70,6 +71,10 @@ class EntryView {
     @State var topInsetVp: Float64 = 38.0
     @State var bottomInsetVp: Float64 = 16.0
     @State var wideGamutActive: Bool = false
+    @State var outputDisplayP3: Bool = false
+    @State var currentIsRaw: Bool = false
+    @State var currentInputColorSpace: String = "sRGB"
+    @State var currentInputIsLinear: Bool = false
     @State var immersiveMode: Bool = false
     @State var isWideLayout: Bool = false
     @State var canvasWidthVp: Float64 = 360.0
@@ -190,6 +195,7 @@ class EntryView {
     @State var exportKeepExif: Bool = true
     @State var gpuSummary: String = "正在探测 Vulkan GPU..."
     @State var buildInfoText: String = ""
+    @State var librawInfoText: String = ""
     @State var smokeTestOutput: String = ""
     @State var isRunningSmokeTest: Bool = false
     @State var showLicenseText: Bool = false
@@ -203,6 +209,9 @@ class EntryView {
         this.topInsetVp = AppContextHolder.getTopInsetVp()
         this.bottomInsetVp = AppContextHolder.getBottomInsetVp()
         this.wideGamutActive = AppContextHolder.isWideGamutActive()
+        this.outputDisplayP3 = this.wideGamutActive
+        this.params.outputColorSpace = if (this.outputDisplayP3) { "Display P3" } else { "sRGB" }
+        this.librawInfoText = getLibRawVersion()
         initPersistenceAndSync()
         bootstrapEngine()
     }
@@ -223,6 +232,7 @@ class EntryView {
                 // Restore last-used darkroom recipe from Preferences
                 match (DarkroomStore.loadLastParams(ctx)) {
                     case Some(saved) =>
+                        saved.outputColorSpace = if (this.outputDisplayP3) { "Display P3" } else { "sRGB" }
                         this.params = saved
                         syncUiStateFromParams()
                     case None => ()
@@ -324,6 +334,7 @@ class EntryView {
         this.contrastMaskShadows = this.params.contrastMaskShadows
         this.scannerWhiteCorr = this.params.scannerWhiteCorrection
         this.scannerBlackCorr = this.params.scannerBlackCorrection
+        this.outputDisplayP3 = (this.params.outputColorSpace == "Display P3")
     }
 
     private func recordUndoPoint(): Unit {
@@ -440,7 +451,7 @@ class EntryView {
 
     private func applyOpenedPhoto(res: DecodedPhotoResult, isDemo: Bool): Unit {
         let origPm = if (res.ok) {
-            MediaBridge.createDisplayPixelMap(res.origRgba, res.width, res.height)
+            MediaBridge.createDisplayPixelMap(res.origRgba, res.width, res.height, isDisplayP3: res.origIsDisplayP3)
         } else {
             Option<PixelMap>.None
         }
@@ -451,6 +462,11 @@ class EntryView {
                 this.origPreviewPixelMap = origPm
                 this.currentSourceWidth = res.width
                 this.currentSourceHeight = res.height
+                this.currentIsRaw = res.isRaw
+                this.currentInputColorSpace = res.inputColorSpace
+                this.currentInputIsLinear = res.inputIsLinear
+                this.params.inputColorSpace = res.inputColorSpace
+                this.params.inputCctfDecoding = !res.inputIsLinear
                 if (this.params.overscanActive) {
                     this.params.applyOverscanGateCrop(this.params.overscanFormat, res.width, res.height)
                     this.cropPreset = this.params.overscanFormat
@@ -475,7 +491,15 @@ class EntryView {
                     this.imageSizeText = "${res.width}×${res.height}"
                 }
                 this.exifSummaryText = res.exifSummary
-                this.showToast(if (isDemo) { "暗房已就绪 · 内置光谱示例图" } else { "已载入底片 (${res.width}×${res.height})" })
+                if (isDemo) {
+                    this.showToast("暗房已就绪 · 内置光谱示例图")
+                } else if (res.isRaw) {
+                    this.showToast("已载入 16-bit 线性 RAW (${res.originalWidth}×${res.originalHeight} · ${res.inputColorSpace})")
+                } else if (res.inputColorSpace == "Display P3") {
+                    this.showToast("已载入广色域 P3 底片 (${res.width}×${res.height})")
+                } else {
+                    this.showToast("已载入底片 (${res.width}×${res.height})")
+                }
             } else {
                 this.isRendering = false
                 this.errorMessage = "打开照片失败: ${res.message}"
@@ -502,7 +526,7 @@ class EntryView {
     private func openGalleryUri(uri: String): Unit {
         this.isRendering = true
         this.errorMessage = ""
-        this.showToast("正在解码照片并读取 EXIF...")
+        this.showToast("正在解码照片 / RAW 并检测色域与 EXIF...")
         this.scheduler.openGalleryUriAsync(
             uri,
             this.params,
@@ -579,6 +603,45 @@ class EntryView {
             case None =>
                 this.errorMessage = "未获取到应用上下文"
         }
+    }
+
+    private func pickRawPhoto(): Unit {
+        triggerHapticTick(8)
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                MediaBridge.pickRawFile(ctx, { uriOpt: Option<String>, msg: String =>
+                    match (uriOpt) {
+                        case Some(uri) =>
+                            launch {
+                                this.showToast("正在使用 LibRaw 解码 16-bit 线性 RAW...")
+                                this.addAndOpenGalleryUri(uri)
+                            }
+                        case None =>
+                            if (!msg.isEmpty() && msg != "未选择 RAW 文件") {
+                                launch {
+                                    this.showToast(msg)
+                                }
+                            }
+                    }
+                })
+            case None =>
+                this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func setOutputColorSpace(useP3: Bool): Unit {
+        if (this.outputDisplayP3 == useP3) {
+            return
+        }
+        triggerHapticTick(8)
+        this.outputDisplayP3 = useP3
+        this.params.outputColorSpace = if (useP3) { "Display P3" } else { "sRGB" }
+        this.showToast(if (useP3) {
+            "色彩输出已切换为 Display P3 广色域 (渲染与导出同步写入 ICC)"
+        } else {
+            "色彩输出已切换为 sRGB 标准色域 (通用网络分享)"
+        })
+        triggerRender(true)
     }
 
     private func importBatchRoll(): Unit {
@@ -663,6 +726,9 @@ class EntryView {
         recordUndoPoint()
         let loaded = FilmParams.deserializeRecipe(recipe.payload)
         loaded.dateImprintText = this.params.dateImprintText
+        loaded.inputColorSpace = this.params.inputColorSpace
+        loaded.inputCctfDecoding = this.params.inputCctfDecoding
+        loaded.outputColorSpace = this.params.outputColorSpace
         if (loaded.overscanActive) {
             loaded.applyOverscanGateCrop(loaded.overscanFormat, this.currentSourceWidth, this.currentSourceHeight)
         } else if (loaded.cropPreset != "原比例") {
@@ -675,7 +741,8 @@ class EntryView {
     }
 
     private func handleRenderUpdate(upd: RenderUpdate): Unit {
-        let pmOpt = MediaBridge.createDisplayPixelMap(upd.frame.rgba8, upd.frame.width, upd.frame.height)
+        let frameIsP3 = (upd.frame.outputColorSpace == "Display P3")
+        let pmOpt = MediaBridge.createDisplayPixelMap(upd.frame.rgba8, upd.frame.width, upd.frame.height, isDisplayP3: frameIsP3)
         let badge = if (upd.tier == "lut") {
             "LUT ⚡"
         } else if (upd.frame.reprint) {
@@ -1149,16 +1216,15 @@ class EntryView {
                         .fontSize(15)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Color(DarkroomTheme.ACCENT))
-                    if (this.wideGamutActive) {
-                        Text("P3")
-                            .fontSize(9)
-                            .fontWeight(FontWeight.Bold)
-                            .fontColor(Color(DarkroomTheme.BG_ROOT))
-                            .backgroundColor(Color(DarkroomTheme.SUCCESS))
-                            .borderRadius(3)
-                            .padding(left: 4, right: 4, top: 1, bottom: 1)
-                            .margin(left: 5)
-                    }
+                    Text(if (this.outputDisplayP3) { "P3" } else { "sRGB" })
+                        .fontSize(9)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(if (this.outputDisplayP3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_SECONDARY }))
+                        .backgroundColor(Color(if (this.outputDisplayP3) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_CARD }))
+                        .borderRadius(3)
+                        .padding(left: 5, right: 5, top: 1, bottom: 1)
+                        .margin(left: 5)
+                        .onClick({ _ => this.setOutputColorSpace(!this.outputDisplayP3) })
                 }
                 .alignItems(VerticalAlign.Center)
                 Text("HarmonyOS 2.0 · Cangjie")
@@ -1407,6 +1473,17 @@ class EntryView {
                                         .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.TEXT_PRIMARY } else { DarkroomTheme.ACCENT }))
                                         .borderRadius(4)
                                         .padding(left: 6, right: 6, top: 2, bottom: 2)
+
+                                    if (this.currentIsRaw) {
+                                        Text("RAW 16-bit")
+                                            .fontSize(9)
+                                            .fontWeight(FontWeight.Bold)
+                                            .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                            .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                                            .borderRadius(4)
+                                            .padding(left: 5, right: 5, top: 2, bottom: 2)
+                                            .margin(left: 4)
+                                    }
 
                                     Text(" ${this.filmStockName} · ${this.renderElapsedText}")
                                         .fontSize(11)
@@ -2720,11 +2797,20 @@ class EntryView {
             // 1. Multi-Photo Film Roll Card
             Column {
                 Row {
-                    Text("胶卷卷轴 (Film Roll · ${this.rollTitles.size} 帧)")
+                    Text("胶卷卷轴 (${this.rollTitles.size} 帧)")
                         .fontSize(12)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
                     Row {
+                        Button("导入 RAW")
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(DarkroomTheme.BG_ROOT))
+                            .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                            .borderRadius(10)
+                            .height(24)
+                            .padding(left: 8, right: 8)
+                            .onClick({ _ => this.pickRawPhoto() })
                         Button("批量入卷")
                             .fontSize(10)
                             .fontColor(Color(DarkroomTheme.BG_ROOT))
@@ -2732,15 +2818,16 @@ class EntryView {
                             .borderRadius(10)
                             .height(24)
                             .padding(left: 8, right: 8)
+                            .margin(left: 5)
                             .onClick({ _ => this.importBatchRoll() })
-                        Button("同步配方至整卷")
+                        Button("同步整卷")
                             .fontSize(10)
                             .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
                             .backgroundColor(Color(DarkroomTheme.BG_PANEL))
                             .borderRadius(10)
                             .height(24)
                             .padding(left: 8, right: 8)
-                            .margin(left: 6)
+                            .margin(left: 5)
                             .onClick({ _ => this.syncRecipeToEntireRoll() })
                     }
                 }
@@ -2849,13 +2936,40 @@ class EntryView {
             .alignItems(HorizontalAlign.Start)
             .margin(bottom: 10)
 
-            // 3. Export Settings Card
+            // 3. Export Settings & End-to-End Color Management Card
             Column {
-                Text("全分辨率暗房导出")
+                Text("全分辨率暗房导出与色彩管理")
                     .fontSize(12)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .margin(bottom: 6)
+
+                Text("当前链路: ${this.currentInputColorSpace}${if (this.currentInputIsLinear) { " (线性 16-bit)" } else { "" }} → ${if (this.outputDisplayP3) { "Display P3 (广色域 ICC)" } else { "sRGB (标准 ICC)" }}")
+                    .fontSize(10)
+                    .fontColor(Color(if (this.outputDisplayP3) { DarkroomTheme.SUCCESS } else { DarkroomTheme.TEXT_SECONDARY }))
                     .margin(bottom: 8)
+
+                Row {
+                    Button("Display P3 广色域")
+                        .fontSize(11)
+                        .fontColor(Color(if (this.outputDisplayP3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                        .backgroundColor(Color(if (this.outputDisplayP3) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_PANEL }))
+                        .borderRadius(12)
+                        .height(28)
+                        .padding(left: 11, right: 11)
+                        .onClick({ _ => this.setOutputColorSpace(true) })
+
+                    Button("sRGB 标准色域")
+                        .fontSize(11)
+                        .fontColor(Color(if (!this.outputDisplayP3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                        .backgroundColor(Color(if (!this.outputDisplayP3) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                        .borderRadius(12)
+                        .height(28)
+                        .padding(left: 11, right: 11)
+                        .margin(left: 8)
+                        .onClick({ _ => this.setOutputColorSpace(false) })
+                }
+                .margin(bottom: 8)
 
                 Row {
                     Button("JPEG (体积小)")
@@ -2945,6 +3059,13 @@ class EntryView {
                     Text("Engine: ${this.buildInfoText}")
                         .fontSize(10)
                         .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                        .margin(bottom: 3)
+                }
+
+                if (!this.librawInfoText.isEmpty()) {
+                    Text("RAW 解码: ${this.librawInfoText} · 窗口广色域=${if (this.wideGamutActive) { "Display P3" } else { "sRGB" }}")
+                        .fontSize(10)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
                         .margin(bottom: 8)
                 }
 
@@ -3000,7 +3121,7 @@ class EntryView {
             // 5. Open Source License Compliance Card
             Column {
                 Row {
-                    Text("开源许可声明 (GPL-3.0 / CC BY-SA 4.0)")
+                    Text("开源许可声明 (GPL-3.0 / CC BY-SA 4.0 / LGPL-2.1)")
                         .fontSize(11)
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
@@ -3017,9 +3138,11 @@ class EntryView {
                                 let resDir = this.scheduler.getResourcesDir()
                                 let gpl = ResourceSync.readLicenseText(resDir, "LICENSE")
                                 let cc = ResourceSync.readLicenseText(resDir, "SPEKTRAFILM_LICENSE.txt")
-                                let gplHead = if (gpl.size > 900) { gpl[0..900] + "\n..." } else { gpl }
-                                let ccHead = if (cc.size > 700) { cc[0..700] + "\n..." } else { cc }
-                                this.licensePreview = "【SpektraLab Engine — GPL-3.0-or-later】\n${gplHead}\n\n【Spektrafilm Profiles — CC BY-SA 4.0】\n${ccHead}"
+                                let lr = ResourceSync.readLicenseText(resDir, "LIBRAW_COPYRIGHT")
+                                let gplHead = if (gpl.size > 800) { gpl[0..800] + "\n..." } else { gpl }
+                                let ccHead = if (cc.size > 600) { cc[0..600] + "\n..." } else { cc }
+                                let lrHead = if (lr.size > 600) { lr[0..600] + "\n..." } else { lr }
+                                this.licensePreview = "【SpektraLab Engine — GPL-3.0-or-later】\n${gplHead}\n\n【Spektrafilm Profiles — CC BY-SA 4.0】\n${ccHead}\n\n【LibRaw 0.22.2 — LGPL-2.1】\n${lrHead}"
                             }
                         })
                 }
@@ -3027,7 +3150,7 @@ class EntryView {
                 .justifyContent(FlexAlign.SpaceBetween)
                 .alignItems(VerticalAlign.Center)
 
-                Text("基于上游 JamesQiu2005/SpektraLab (GPL-3.0-or-later) 与 Andrea Volpato spektrafilm 光谱数据 (CC BY-SA 4.0)。")
+                Text("基于上游 JamesQiu2005/SpektraLab (GPL-3.0-or-later)、Andrea Volpato spektrafilm 光谱数据 (CC BY-SA 4.0) 与 LibRaw 0.22.2 (LGPL-2.1)。")
                     .fontSize(10)
                     .fontColor(Color(DarkroomTheme.TEXT_MUTED))
                     .margin(top: 6)

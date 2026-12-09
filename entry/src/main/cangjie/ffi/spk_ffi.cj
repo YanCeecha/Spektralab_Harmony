@@ -36,6 +36,10 @@ public struct SpkOhosDecodedImage {
     public var height: UInt32 = 0
     public var originalWidth: UInt32 = 0
     public var originalHeight: UInt32 = 0
+    public var isRaw: Int32 = 0
+    public var inputIsLinear: Int32 = 0
+    public var inputColorSpace: VArray<UInt8, $32> = VArray<UInt8, $32>(repeat: 0)
+    public var rawDecoderInfo: VArray<UInt8, $64> = VArray<UInt8, $64>(repeat: 0)
     public var exifSummary: VArray<UInt8, $192> = VArray<UInt8, $192>(repeat: 0)
     public var exifDate: VArray<UInt8, $32> = VArray<UInt8, $32>(repeat: 0)
 }
@@ -90,9 +94,10 @@ foreign {
     func spk_build_info(): CString
 }
 
-// HarmonyOS thin native I/O & Vulkan probe libspk_ohos_io.so
+// HarmonyOS thin native I/O, RAW decoder & Display P3 color helper libspk_ohos_io.so
 foreign {
     func spk_ohos_probe_vulkan(outInfo: CPointer<SpkOhosVulkanInfo>): Int32
+    func spk_ohos_libraw_version(outBuf: CPointer<UInt8>, outCap: UInt32): Unit
     func spk_ohos_decode_fd_to_f32(
         fd: Int32,
         maxLongEdge: UInt32,
@@ -113,6 +118,15 @@ foreign {
         outImg: CPointer<SpkOhosDecodedImage>
     ): Int32
     func spk_ohos_free_decoded(img: CPointer<SpkOhosDecodedImage>): Unit
+    func spk_ohos_f32_rgb_to_display_rgba8(
+        rgbF32: CPointer<Float32>,
+        width: UInt32,
+        height: UInt32,
+        inputColorSpace: CString,
+        inputIsLinear: Int32,
+        dstIsP3: Int32,
+        outRgba8: CPointer<UInt8>
+    ): Unit
     func spk_ohos_f32_rgb_to_rgba8(
         rgbF32: CPointer<Float32>,
         width: UInt32,
@@ -164,6 +178,7 @@ foreign {
         outFd: Int32,
         mimeType: CString,
         quality: UInt8,
+        outputColorSpace: CString,
         errBuf: CPointer<UInt8>,
         errCap: UInt32
     ): Int32
@@ -175,6 +190,7 @@ foreign {
         outPath: CString,
         mimeType: CString,
         quality: UInt8,
+        outputColorSpace: CString,
         errBuf: CPointer<UInt8>,
         errCap: UInt32
     ): Int32
@@ -209,6 +225,18 @@ public func fixedBytesToString192(arr: VArray<UInt8, $192>): String {
     return String.fromUtf8(bytes.toArray())
 }
 
+public func fixedBytesToString64(arr: VArray<UInt8, $64>): String {
+    let bytes = ArrayList<UInt8>()
+    for (i in 0..64) {
+        let b = arr[i]
+        if (b == 0) {
+            break
+        }
+        bytes.add(b)
+    }
+    return String.fromUtf8(bytes.toArray())
+}
+
 public func fixedBytesToString32(arr: VArray<UInt8, $32>): String {
     let bytes = ArrayList<UInt8>()
     for (i in 0..32) {
@@ -219,6 +247,20 @@ public func fixedBytesToString32(arr: VArray<UInt8, $32>): String {
         bytes.add(b)
     }
     return String.fromUtf8(bytes.toArray())
+}
+
+public func getLibRawVersion(): String {
+    let buf = Array<UInt8>(96, repeat: 0)
+    unsafe {
+        let handle = acquireArrayRawData(buf)
+        try {
+            spk_ohos_libraw_version(handle.pointer, UInt32(buf.size))
+        } finally {
+            releaseArrayRawData(handle)
+        }
+    }
+    let s = cBufToString(buf)
+    return if (s.isEmpty()) { "disabled" } else { s }
 }
 
 public func triggerHapticTick(durationMs: Int32): Unit {
@@ -368,6 +410,11 @@ public class DecodedPhotoResult {
     public let height: UInt32
     public let originalWidth: UInt32
     public let originalHeight: UInt32
+    public let isRaw: Bool
+    public let inputIsLinear: Bool
+    public let inputColorSpace: String
+    public let rawDecoderInfo: String
+    public let origIsDisplayP3: Bool
     public let exifSummary: String
     public let exifDate: String
 
@@ -379,6 +426,11 @@ public class DecodedPhotoResult {
         height: UInt32,
         originalWidth: UInt32,
         originalHeight: UInt32,
+        isRaw: Bool,
+        inputIsLinear: Bool,
+        inputColorSpace: String,
+        rawDecoderInfo: String,
+        origIsDisplayP3: Bool,
         exifSummary: String,
         exifDate: String
     ) {
@@ -389,12 +441,17 @@ public class DecodedPhotoResult {
         this.height = height
         this.originalWidth = originalWidth
         this.originalHeight = originalHeight
+        this.isRaw = isRaw
+        this.inputIsLinear = inputIsLinear
+        this.inputColorSpace = inputColorSpace
+        this.rawDecoderInfo = rawDecoderInfo
+        this.origIsDisplayP3 = origIsDisplayP3
         this.exifSummary = exifSummary
         this.exifDate = exifDate
     }
 
     public static func fail(msg: String): DecodedPhotoResult {
-        return DecodedPhotoResult(false, msg, Array<UInt8>(), 0, 0, 0, 0, "", "")
+        return DecodedPhotoResult(false, msg, Array<UInt8>(), 0, 0, 0, 0, false, false, "sRGB", "", false, "", "")
     }
 }
 
@@ -404,6 +461,7 @@ public class RenderedFrame {
     public let height: UInt32
     public let elapsedMs: Float64
     public let reprint: Bool
+    public let outputColorSpace: String
     public let histogram64: Array<UInt32>
     public let histR64: Array<UInt32>
     public let histG64: Array<UInt32>
@@ -415,6 +473,7 @@ public class RenderedFrame {
         height: UInt32,
         elapsedMs: Float64,
         reprint: Bool,
+        outputColorSpace: String,
         histogram64: Array<UInt32>,
         histR64: Array<UInt32>,
         histG64: Array<UInt32>,
@@ -425,6 +484,7 @@ public class RenderedFrame {
         this.height = height
         this.elapsedMs = elapsedMs
         this.reprint = reprint
+        this.outputColorSpace = outputColorSpace
         this.histogram64 = histogram64
         this.histR64 = histR64
         this.histG64 = histG64
@@ -561,7 +621,12 @@ public class NativeEngineHost {
         currentHeight = 0
     }
 
-    public func openSampleImage(width: UInt32, height: UInt32, paramsJson: String): DecodedPhotoResult {
+    public func openSampleImage(
+        width: UInt32,
+        height: UInt32,
+        dstIsP3: Bool,
+        buildParamsJson: (String, Bool) -> String
+    ): DecodedPhotoResult {
         if (enginePtr.isNull()) {
             return DecodedPhotoResult.fail("Engine not initialized")
         }
@@ -570,10 +635,15 @@ public class NativeEngineHost {
         if (rc != 0 || decoded.rgbF32.isNull()) {
             return DecodedPhotoResult.fail("Failed to generate sample image")
         }
-        return openDecodedImage(decoded, paramsJson)
+        return openDecodedImage(decoded, dstIsP3, buildParamsJson)
     }
 
-    public func openImageFromFd(fd: Int32, maxLongEdge: UInt32, paramsJson: String): DecodedPhotoResult {
+    public func openImageFromFd(
+        fd: Int32,
+        maxLongEdge: UInt32,
+        dstIsP3: Bool,
+        buildParamsJson: (String, Bool) -> String
+    ): DecodedPhotoResult {
         if (enginePtr.isNull()) {
             return DecodedPhotoResult.fail("Engine not initialized")
         }
@@ -590,29 +660,51 @@ public class NativeEngineHost {
         if (rc != 0 || decoded.rgbF32.isNull()) {
             return DecodedPhotoResult.fail("Decode failed: ${cBufToString(errBuf)}")
         }
-        return openDecodedImage(decoded, paramsJson)
+        return openDecodedImage(decoded, dstIsP3, buildParamsJson)
     }
 
-    private func openDecodedImage(decodedIn: SpkOhosDecodedImage, paramsJson: String): DecodedPhotoResult {
+    private func openDecodedImage(
+        decodedIn: SpkOhosDecodedImage,
+        dstIsP3: Bool,
+        buildParamsJson: (String, Bool) -> String
+    ): DecodedPhotoResult {
         var decoded = decodedIn
         closeSession()
 
         let origW = decoded.originalWidth
         let origH = decoded.originalHeight
+        let isRaw = (decoded.isRaw != 0)
+        let isLin = (decoded.inputIsLinear != 0)
+        let detectedCs = fixedBytesToString32(decoded.inputColorSpace)
+        let inputCs = if (detectedCs.isEmpty()) { "sRGB" } else { detectedCs }
+        let rawInfo = fixedBytesToString64(decoded.rawDecoderInfo)
         let exifSum = fixedBytesToString192(decoded.exifSummary)
         let exifDt = fixedBytesToString32(decoded.exifDate)
 
-        // Capture an RGBA8 copy of the original image for Before/After & Split-Wipe comparison
+        // Capture a color-managed RGBA8 copy of the original image for Before/After & Split-Wipe comparison
+        // (transforms linear ProPhoto RAW / Display P3 / Adobe RGB cleanly to target display gamut!)
         let origBytes = Int64(decoded.width) * Int64(decoded.height) * 4
         let origRgba = Array<UInt8>(origBytes, repeat: 0)
         unsafe {
+            let cInputCs = LibC.mallocCString(inputCs)
             let dstHandle = acquireArrayRawData(origRgba)
             try {
-                spk_ohos_f32_rgb_to_rgba8(decoded.rgbF32, decoded.width, decoded.height, dstHandle.pointer)
+                spk_ohos_f32_rgb_to_display_rgba8(
+                    decoded.rgbF32,
+                    decoded.width,
+                    decoded.height,
+                    cInputCs,
+                    if (isLin) { 1 } else { 0 },
+                    if (dstIsP3) { 1 } else { 0 },
+                    dstHandle.pointer
+                )
             } finally {
                 releaseArrayRawData(dstHandle)
+                LibC.free(cInputCs)
             }
         }
+
+        let paramsJson = buildParamsJson(inputCs, isLin)
 
         var img = SpkImage()
         img.data = decoded.rgbF32
@@ -647,7 +739,10 @@ public class NativeEngineHost {
 
         currentWidth = img.width
         currentHeight = img.height
-        return DecodedPhotoResult(true, openMsg, origRgba, img.width, img.height, origW, origH, exifSum, exifDt)
+        return DecodedPhotoResult(
+            true, openMsg, origRgba, img.width, img.height, origW, origH,
+            isRaw, isLin, inputCs, rawInfo, dstIsP3, exifSum, exifDt
+        )
     }
 
     public func setParams(paramsDeltaJson: String): (Bool, String) {
@@ -740,7 +835,7 @@ public class NativeEngineHost {
         return (true, reply)
     }
 
-    private func extractFrameFromResult(resIn: SpkResult, forceReprint: Bool): RenderedFrame {
+    private func extractFrameFromResult(resIn: SpkResult, forceReprint: Bool, outputColorSpace: String): RenderedFrame {
         var res = resIn
         let rgbaBytes = Int64(res.width) * Int64(res.height) * 4
         let rgba8 = Array<UInt8>(rgbaBytes, repeat: 0)
@@ -773,10 +868,14 @@ public class NativeEngineHost {
                 spk_result_free(inout res)
             }
         }
-        return RenderedFrame(rgba8, w, h, elapsed, isReprint, histL, histR, histG, histB)
+        return RenderedFrame(rgba8, w, h, elapsed, isReprint, outputColorSpace, histL, histR, histG, histB)
     }
 
-    public func renderTier(tier: String, preferReprint!: Bool = false): (Bool, String, Option<RenderedFrame>) {
+    public func renderTier(
+        tier: String,
+        preferReprint!: Bool = false,
+        outputColorSpace!: String = "sRGB"
+    ): (Bool, String, Option<RenderedFrame>) {
         if (sessionPtr.isNull()) {
             return (false, "No active session", None)
         }
@@ -813,7 +912,7 @@ public class NativeEngineHost {
             return (false, errMsg, None)
         }
 
-        let frame = extractFrameFromResult(res, false)
+        let frame = extractFrameFromResult(res, false, outputColorSpace)
         return (true, "OK", Some(frame))
     }
 
@@ -845,11 +944,17 @@ public class NativeEngineHost {
             unsafe { spk_result_free(inout res) }
             return (false, "LUT unavailable", None)
         }
-        let frame = extractFrameFromResult(res, true)
+        // All shipped print_luts.json tables are baked in Display P3 output color space
+        let frame = extractFrameFromResult(res, true, "Display P3")
         return (true, "OK", Some(frame))
     }
 
-    public func exportFullToFd(fd: Int32, mimeType: String, quality: UInt8): (Bool, String, UInt32, UInt32, Float64) {
+    public func exportFullToFd(
+        fd: Int32,
+        mimeType: String,
+        quality: UInt8,
+        outputColorSpace: String
+    ): (Bool, String, UInt32, UInt32, Float64) {
         if (sessionPtr.isNull()) {
             return (false, "No active session", 0, 0, 0.0)
         }
@@ -881,14 +986,16 @@ public class NativeEngineHost {
         let errBuf = Array<UInt8>(256, repeat: 0)
         let packRc: Int32 = unsafe {
             let cMime = LibC.mallocCString(mimeType)
+            let cOutCs = LibC.mallocCString(outputColorSpace)
             let errHandle = acquireArrayRawData(errBuf)
             try {
                 spk_ohos_pack_rgba16_to_fd(
                     res.rgba16, res.width, res.height, res.rowStridePx,
-                    fd, cMime, quality, errHandle.pointer, UInt32(errBuf.size)
+                    fd, cMime, quality, cOutCs, errHandle.pointer, UInt32(errBuf.size)
                 )
             } finally {
                 releaseArrayRawData(errHandle)
+                LibC.free(cOutCs)
                 LibC.free(cMime)
                 spk_result_free(inout res)
             }
@@ -903,7 +1010,12 @@ public class NativeEngineHost {
         return (true, "Exported ${outW}x${outH}", outW, outH, elapsed)
     }
 
-    public func exportFullToPath(outPath: String, mimeType: String, quality: UInt8): (Bool, String, UInt32, UInt32, Float64) {
+    public func exportFullToPath(
+        outPath: String,
+        mimeType: String,
+        quality: UInt8,
+        outputColorSpace: String
+    ): (Bool, String, UInt32, UInt32, Float64) {
         if (sessionPtr.isNull()) {
             return (false, "No active session", 0, 0, 0.0)
         }
@@ -936,14 +1048,16 @@ public class NativeEngineHost {
         let packRc: Int32 = unsafe {
             let cPath = LibC.mallocCString(outPath)
             let cMime = LibC.mallocCString(mimeType)
+            let cOutCs = LibC.mallocCString(outputColorSpace)
             let errHandle = acquireArrayRawData(errBuf)
             try {
                 spk_ohos_pack_rgba16_to_path(
                     res.rgba16, res.width, res.height, res.rowStridePx,
-                    cPath, cMime, quality, errHandle.pointer, UInt32(errBuf.size)
+                    cPath, cMime, quality, cOutCs, errHandle.pointer, UInt32(errBuf.size)
                 )
             } finally {
                 releaseArrayRawData(errHandle)
+                LibC.free(cOutCs)
                 LibC.free(cMime)
                 LibC.free(cPath)
                 spk_result_free(inout res)

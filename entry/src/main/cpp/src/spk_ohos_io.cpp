@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,8 +21,13 @@
 #include <multimedia/image_framework/image/image_packer_native.h>
 #include <multimedia/image_framework/image/image_source_native.h>
 #include <multimedia/image_framework/image/pixelmap_native.h>
+#include <native_color_space_manager/native_color_space_manager.h>
 #include <sensors/vibrator_type.h>
 #include <vulkan/vulkan_core.h>
+
+#ifdef SPK_OHOS_HAS_LIBRAW
+#include <libraw/libraw.h>
+#endif
 
 namespace {
 
@@ -35,6 +42,491 @@ void write_err(char* buf, uint32_t cap, const char* msg) {
     }
     std::snprintf(buf, cap, "%s", msg);
 }
+
+inline float srgb_to_linear(float v) {
+    if (v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    return (v <= 0.040449936f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+inline float linear_to_srgb(float v) {
+    if (v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+}
+
+inline float adobe_to_linear(float v) {
+    if (v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    return std::pow(v, 563.0f / 256.0f);
+}
+
+inline float prophoto_to_linear(float v) {
+    if (v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    return (v < 16.0f / 512.0f) ? (v / 16.0f) : std::pow(v, 1.8f);
+}
+
+void detect_pixelmap_colorspace(
+    OH_PixelmapNative* pixelmap,
+    char* out_cs,
+    size_t cs_cap,
+    int32_t* out_is_linear
+) {
+    if (out_cs && cs_cap > 0) std::snprintf(out_cs, cs_cap, "sRGB");
+    if (out_is_linear) *out_is_linear = 0;
+    if (!pixelmap) return;
+
+    OH_NativeColorSpaceManager* cs = nullptr;
+    Image_ErrorCode rc = OH_PixelmapNative_GetColorSpaceNative(pixelmap, &cs);
+    if (rc != IMAGE_SUCCESS || !cs) return;
+
+    int cs_name = OH_NativeColorSpaceManager_GetColorSpaceName(cs);
+    OH_NativeColorSpaceManager_Destroy(cs);
+
+    const char* spk_name = "sRGB";
+    int32_t is_lin = 0;
+    switch (cs_name) {
+        case DISPLAY_P3:
+        case DCI_P3:
+        case DISPLAY_P3_LIMIT:
+        case P3_HLG:
+        case P3_PQ:
+        case P3_HLG_LIMIT:
+        case P3_PQ_LIMIT:
+            spk_name = "Display P3";
+            is_lin = 0;
+            break;
+        case LINEAR_P3:
+            spk_name = "Display P3";
+            is_lin = 1;
+            break;
+        case ADOBE_RGB:
+        case ADOBE_RGB_LIMIT:
+            spk_name = "Adobe RGB (1998)";
+            is_lin = 0;
+            break;
+        case BT709:
+        case BT709_LIMIT:
+            spk_name = "ITU-R BT.709";
+            is_lin = 0;
+            break;
+        case BT2020_HLG:
+        case BT2020_PQ:
+        case BT2020_HLG_LIMIT:
+        case BT2020_PQ_LIMIT:
+            spk_name = "ITU-R BT.2020";
+            is_lin = 0;
+            break;
+        case LINEAR_BT2020:
+            spk_name = "ITU-R BT.2020";
+            is_lin = 1;
+            break;
+        case LINEAR_SRGB:
+            spk_name = "sRGB";
+            is_lin = 1;
+            break;
+        case SRGB:
+        case SRGB_LIMIT:
+        case NONE:
+        default:
+            spk_name = "sRGB";
+            is_lin = 0;
+            break;
+    }
+
+    if (out_cs && cs_cap > 0) std::snprintf(out_cs, cs_cap, "%s", spk_name);
+    if (out_is_linear) *out_is_linear = is_lin;
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Detected PixelMap colorspace enum=%{public}d -> spk='%{public}s' linear=%{public}d",
+                 cs_name, spk_name, is_lin);
+}
+
+bool is_standard_raster_magic(const uint8_t* hdr, ssize_t n) {
+    if (!hdr || n < 4) return false;
+    // JPEG: FF D8 FF
+    if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF) return true;
+    // PNG: 89 50 4E 47
+    if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47) return true;
+    // GIF: GIF8
+    if (hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8') return true;
+    // BMP: BM
+    if (hdr[0] == 'B' && hdr[1] == 'M') return true;
+    // WebP: RIFF....WEBP
+    if (n >= 12 && std::memcmp(hdr, "RIFF", 4) == 0 && std::memcmp(hdr + 8, "WEBP", 4) == 0) return true;
+    // HEIF / AVIF ISO-BMFF (explicitly excluding Canon CR3 "crx ")
+    if (n >= 12 && std::memcmp(hdr + 4, "ftyp", 4) == 0) {
+        const char* brand = reinterpret_cast<const char*>(hdr + 8);
+        if (std::memcmp(brand, "heic", 4) == 0 ||
+            std::memcmp(brand, "heix", 4) == 0 ||
+            std::memcmp(brand, "hevc", 4) == 0 ||
+            std::memcmp(brand, "hevx", 4) == 0 ||
+            std::memcmp(brand, "mif1", 4) == 0 ||
+            std::memcmp(brand, "msf1", 4) == 0 ||
+            std::memcmp(brand, "avif", 4) == 0 ||
+            std::memcmp(brand, "avis", 4) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef SPK_OHOS_HAS_LIBRAW
+bool read_entire_fd(int32_t fd, std::vector<uint8_t>& out, char* err_buf, uint32_t err_cap) {
+    out.clear();
+    struct stat st{};
+    size_t hint = 0;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        // Guard against absurdly huge non-image files (> 300 MB) on mobile
+        if (st.st_size > 300ll * 1024ll * 1024ll) {
+            write_err(err_buf, err_cap, "RAW file exceeds 300 MB mobile memory limit");
+            return false;
+        }
+        hint = static_cast<size_t>(st.st_size);
+        out.reserve(hint);
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        // Fallback: proceed from current offset if unseekable
+    }
+    uint8_t chunk[65536];
+    while (true) {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            write_err(err_buf, err_cap, "Failed reading RAW file descriptor");
+            return false;
+        }
+        if (out.size() + static_cast<size_t>(n) > 300ull * 1024ull * 1024ull) {
+            write_err(err_buf, err_cap, "RAW stream exceeds 300 MB mobile memory limit");
+            return false;
+        }
+        out.insert(out.end(), chunk, chunk + n);
+    }
+    lseek(fd, 0, SEEK_SET);
+    if (out.empty()) {
+        write_err(err_buf, err_cap, "RAW file is empty");
+        return false;
+    }
+    return true;
+}
+
+std::string trim_cstr(const char* s, size_t max_len) {
+    if (!s) return "";
+    size_t n = strnlen(s, max_len);
+    std::string out(s, n);
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' || out.back() == '\n')) {
+        out.pop_back();
+    }
+    size_t start = 0;
+    while (start < out.size() && (out[start] == ' ' || out[start] == '\t')) {
+        ++start;
+    }
+    return start > 0 ? out.substr(start) : out;
+}
+
+void format_libraw_exif(
+    const LibRaw& raw,
+    char* out_summary,
+    size_t summary_cap,
+    char* out_date,
+    size_t date_cap
+) {
+    if (out_summary && summary_cap > 0) out_summary[0] = '\0';
+    if (out_date && date_cap > 0) out_date[0] = '\0';
+
+    const auto& idata = raw.imgdata.idata;
+    const auto& other = raw.imgdata.other;
+
+    std::string model = trim_cstr(idata.model, sizeof(idata.model));
+    std::string make = trim_cstr(idata.make, sizeof(idata.make));
+    if (model.empty()) model = make;
+
+    std::string summary;
+    auto append_part = [&](const std::string& p) {
+        if (p.empty()) return;
+        if (!summary.empty()) summary += " · ";
+        summary += p;
+    };
+
+    if (!model.empty()) append_part(model);
+    append_part("16-bit RAW");
+
+    if (std::isfinite(other.focal_len) && other.focal_len > 0.5f && other.focal_len < 5000.0f) {
+        char buf[32];
+        if (std::fabs(other.focal_len - std::round(other.focal_len)) < 0.05f) {
+            std::snprintf(buf, sizeof(buf), "%.0fmm", other.focal_len);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1fmm", other.focal_len);
+        }
+        append_part(buf);
+    }
+    if (std::isfinite(other.aperture) && other.aperture > 0.5f && other.aperture < 128.0f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "f/%.1f", other.aperture);
+        append_part(buf);
+    }
+    if (std::isfinite(other.shutter) && other.shutter > 0.0f && other.shutter < 3600.0f) {
+        char buf[32];
+        if (other.shutter < 0.5f) {
+            int denom = std::max(1, static_cast<int>(std::llround(1.0 / static_cast<double>(other.shutter))));
+            std::snprintf(buf, sizeof(buf), "1/%ds", denom);
+        } else if (other.shutter < 10.0f) {
+            std::snprintf(buf, sizeof(buf), "%.1fs", other.shutter);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.0fs", other.shutter);
+        }
+        append_part(buf);
+    }
+    if (std::isfinite(other.iso_speed) && other.iso_speed >= 1.0f && other.iso_speed < 2000000.0f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "ISO %.0f", other.iso_speed);
+        append_part(buf);
+    }
+
+    if (out_summary && summary_cap > 0) {
+        std::snprintf(out_summary, summary_cap, "%s", summary.c_str());
+    }
+
+    if (out_date && date_cap > 0 && other.timestamp > 0) {
+        time_t ts = other.timestamp;
+        struct tm tm_val{};
+        if (localtime_r(&ts, &tm_val) != nullptr) {
+            std::snprintf(
+                out_date, date_cap, "%04d:%02d:%02d %02d:%02d:%02d",
+                tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+                tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec
+            );
+        }
+    }
+}
+
+void downsample_linear_rgb_f32(
+    const float* src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    float* dst
+) {
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        float sy = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
+        int32_t y0 = std::clamp(static_cast<int32_t>(std::floor(sy)), 0, static_cast<int32_t>(src_h) - 1);
+        int32_t y1 = std::min(y0 + 1, static_cast<int32_t>(src_h) - 1);
+        float wy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+        const float* row0 = src + static_cast<size_t>(y0) * src_w * 3u;
+        const float* row1 = src + static_cast<size_t>(y1) * src_w * 3u;
+        float* out_row = dst + static_cast<size_t>(y) * dst_w * 3u;
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            float sx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
+            int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(sx)), 0, static_cast<int32_t>(src_w) - 1);
+            int32_t x1 = std::min(x0 + 1, static_cast<int32_t>(src_w) - 1);
+            float wx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+            const float w00 = (1.0f - wx) * (1.0f - wy);
+            const float w10 = wx * (1.0f - wy);
+            const float w01 = (1.0f - wx) * wy;
+            const float w11 = wx * wy;
+            for (uint32_t c = 0; c < 3u; ++c) {
+                out_row[3u * x + c] =
+                    row0[3u * x0 + c] * w00 +
+                    row0[3u * x1 + c] * w10 +
+                    row1[3u * x0 + c] * w01 +
+                    row1[3u * x1 + c] * w11;
+            }
+        }
+    }
+}
+
+// Returns: 0 on success, -10 if not a supported RAW file (caller may fall back to ImageSource),
+//          other negative values on genuine RAW decode failure.
+int32_t decode_raw_fd_to_f32(
+    int32_t fd,
+    uint32_t max_long_edge,
+    spk_ohos_decoded_image* out_img,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (fd < 0 || !out_img) {
+        write_err(err_buf, err_cap, "invalid RAW decode arguments");
+        return -1;
+    }
+    std::memset(out_img, 0, sizeof(*out_img));
+
+    std::vector<uint8_t> file_bytes;
+    if (!read_entire_fd(fd, file_bytes, err_buf, err_cap)) {
+        return -2;
+    }
+
+    auto raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+    auto& p = raw->imgdata.params;
+    // Match upstream engine/src/io/raw_decoder.cpp compatible 16-bit linear ProPhoto policy
+    p.user_qual = 3;  // AHD demosaic (LibRaw automatically handles X-Trans)
+    p.half_size = 0;
+    p.four_color_rgb = 0;
+    p.output_color = 4;  // ProPhoto RGB
+    p.output_bps = 16;   // 16-bit linear precision
+    p.gamm[0] = 1.0;
+    p.gamm[1] = 1.0;     // Linear light (gamma = 1.0, input_cctf_decoding = false)
+    p.no_auto_bright = 1;
+    p.no_auto_scale = 0;
+    p.adjust_maximum_thr = 0.0f;
+    p.bright = 1.0f;
+    p.use_camera_wb = 1;
+    p.use_auto_wb = 0;
+    p.use_camera_matrix = 1;
+    p.user_flip = -1;    // Respect EXIF/RAW orientation automatically
+    p.highlight = 0;
+    p.exp_correc = 0;
+    p.exp_shift = 1.0f;
+    p.exp_preser = 0.0f;
+    p.threshold = 0.0f;
+    p.med_passes = 0;
+    p.fbdd_noiserd = 0;
+
+    int rc = raw->open_buffer(file_bytes.data(), file_bytes.size());
+    if (rc == LIBRAW_FILE_UNSUPPORTED) {
+        write_err(err_buf, err_cap, "Not a camera RAW file");
+        return -10;
+    }
+    if (rc != LIBRAW_SUCCESS) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "LibRaw open failed: %s (%d)", LibRaw::strerror(rc), rc);
+        write_err(err_buf, err_cap, msg);
+        return -3;
+    }
+
+    const char* decoder_name = raw->unpack_function_name();
+    if (decoder_name && std::strstr(decoder_name, "nikon_he_load_raw") != nullptr) {
+        write_err(err_buf, err_cap,
+                  "Nikon HE/HE* high-efficiency NEF compression is unsupported by LibRaw 0.22.2; please use lossless NEF or DNG");
+        return -4;
+    }
+
+    // Record true sensor dimensions (accounting for 90/270-deg flip)
+    uint32_t sensor_w = raw->imgdata.sizes.width;
+    uint32_t sensor_h = raw->imgdata.sizes.height;
+    if (raw->imgdata.sizes.flip == 5 || raw->imgdata.sizes.flip == 6) {
+        std::swap(sensor_w, sensor_h);
+    }
+
+    // For ultra-high-megapixel RAWs (48MP/50MP/61MP), use LibRaw's clean 2x2 half-size superpixel
+    // when it still exceeds max_long_edge, saving 4x RAM and ~4x decode time on mobile.
+    if (max_long_edge > 0) {
+        uint32_t sensor_long = std::max(sensor_w, sensor_h);
+        if (sensor_long >= max_long_edge * 2u - 512u) {
+            p.half_size = 1;
+        }
+    }
+
+    rc = raw->unpack();
+    // Free compressed RAW file buffer immediately after unpack to keep mobile RAM low
+    file_bytes.clear();
+    file_bytes.shrink_to_fit();
+    if (rc != LIBRAW_SUCCESS) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "LibRaw unpack failed: %s (%d)", LibRaw::strerror(rc), rc);
+        write_err(err_buf, err_cap, msg);
+        return -5;
+    }
+
+    // Check if camera/as-shot WB is valid; some mobile DNGs omit cam_mul, so fall back cleanly to auto WB
+    const float* cam_mul = raw->imgdata.rawdata.color.cam_mul;
+    bool valid_cam_wb = std::isfinite(cam_mul[0]) && cam_mul[0] > 1e-5f &&
+                        std::isfinite(cam_mul[1]) && cam_mul[1] > 1e-5f &&
+                        std::isfinite(cam_mul[2]) && cam_mul[2] > 1e-5f;
+    if (!valid_cam_wb) {
+        p.use_camera_wb = 0;
+        p.use_auto_wb = 1;
+    }
+
+    rc = raw->dcraw_process();
+    if (rc != LIBRAW_SUCCESS) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "LibRaw process failed: %s (%d)", LibRaw::strerror(rc), rc);
+        write_err(err_buf, err_cap, msg);
+        return -6;
+    }
+
+    int mem_status = LIBRAW_SUCCESS;
+    using ProcessedPtr = std::unique_ptr<libraw_processed_image_t, decltype(&LibRaw::dcraw_clear_mem)>;
+    ProcessedPtr img(raw->dcraw_make_mem_image(&mem_status), &LibRaw::dcraw_clear_mem);
+    if (mem_status != LIBRAW_SUCCESS || !img ||
+        img->type != LIBRAW_IMAGE_BITMAP || img->bits != 16 || img->colors != 3 ||
+        img->width == 0 || img->height == 0) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "LibRaw output failed: %s (%d)", LibRaw::strerror(mem_status), mem_status);
+        write_err(err_buf, err_cap, msg);
+        return -7;
+    }
+
+    const uint32_t dec_w = img->width;
+    const uint32_t dec_h = img->height;
+    const size_t dec_samples = static_cast<size_t>(dec_w) * static_cast<size_t>(dec_h) * 3u;
+    if (dec_samples * sizeof(uint16_t) != img->data_size) {
+        write_err(err_buf, err_cap, "LibRaw image buffer size mismatch");
+        return -8;
+    }
+
+    std::vector<float> linear_rgb(dec_samples);
+    constexpr float kInv65535 = 1.0f / 65535.0f;
+    for (size_t i = 0; i < dec_samples; ++i) {
+        uint16_t sample = 0;
+        std::memcpy(&sample, img->data + i * sizeof(uint16_t), sizeof(uint16_t));
+        linear_rgb[i] = static_cast<float>(sample) * kInv65535;
+    }
+    img.reset();
+
+    uint32_t out_w = dec_w;
+    uint32_t out_h = dec_h;
+    float* out_buf = nullptr;
+
+    if (max_long_edge > 0 && std::max(dec_w, dec_h) > max_long_edge) {
+        double scale = static_cast<double>(max_long_edge) / static_cast<double>(std::max(dec_w, dec_h));
+        out_w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(dec_w * scale)));
+        out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(dec_h * scale)));
+        out_buf = static_cast<float*>(std::malloc(static_cast<size_t>(out_w) * out_h * 3u * sizeof(float)));
+        if (!out_buf) {
+            write_err(err_buf, err_cap, "Out of memory allocating downsampled RAW buffer");
+            return -9;
+        }
+        downsample_linear_rgb_f32(linear_rgb.data(), dec_w, dec_h, out_w, out_h, out_buf);
+    } else {
+        out_buf = static_cast<float*>(std::malloc(dec_samples * sizeof(float)));
+        if (!out_buf) {
+            write_err(err_buf, err_cap, "Out of memory allocating RAW RGB buffer");
+            return -9;
+        }
+        std::memcpy(out_buf, linear_rgb.data(), dec_samples * sizeof(float));
+    }
+
+    out_img->rgb_f32 = out_buf;
+    out_img->width = out_w;
+    out_img->height = out_h;
+    out_img->original_width = sensor_w > 0 ? sensor_w : dec_w;
+    out_img->original_height = sensor_h > 0 ? sensor_h : dec_h;
+    out_img->is_raw = 1;
+    out_img->input_is_linear = 1;
+    std::snprintf(out_img->input_color_space, sizeof(out_img->input_color_space), "ProPhoto RGB");
+    std::snprintf(out_img->raw_decoder_info, sizeof(out_img->raw_decoder_info),
+                  "LibRaw %s · 16-bit Linear%s",
+                  LibRaw::version(), p.half_size ? " (Half)" : "");
+    format_libraw_exif(
+        *raw,
+        out_img->exif_summary,
+        sizeof(out_img->exif_summary),
+        out_img->exif_date,
+        sizeof(out_img->exif_date)
+    );
+
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Decoded 16-bit linear RAW %{public}ux%{public}u (sensor %{public}ux%{public}u, half=%{public}d) cs='%{public}s' exif='%{public}s'",
+                 out_w, out_h, out_img->original_width, out_img->original_height,
+                 p.half_size, out_img->input_color_space, out_img->exif_summary);
+    return 0;
+}
+#endif
 
 std::string read_exif_prop(OH_ImageSourceNative* source, const char* prop_key) {
     if (!source || !prop_key) return "";
@@ -186,6 +678,14 @@ int32_t decode_image_source_to_f32(
         return -4;
     }
 
+    // Detect source ICC color space (e.g. Display P3 on Huawei/iPhone HEIF & JPEG photos)
+    detect_pixelmap_colorspace(
+        pixelmap,
+        out_img->input_color_space,
+        sizeof(out_img->input_color_space),
+        &out_img->input_is_linear
+    );
+
     OH_Pixelmap_ImageInfo* pm_info = nullptr;
     rc = OH_PixelmapImageInfo_Create(&pm_info);
     if (rc != IMAGE_SUCCESS || !pm_info) {
@@ -246,6 +746,7 @@ int32_t decode_image_source_to_f32(
     out_img->height = h;
     out_img->original_width = orig_w > 0 ? orig_w : w;
     out_img->original_height = orig_h > 0 ? orig_h : h;
+    out_img->is_raw = 0;
     extract_exif_metadata(
         source,
         out_img->exif_summary,
@@ -255,14 +756,24 @@ int32_t decode_image_source_to_f32(
     );
 
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                 "Decoded image %{public}ux%{public}u (orig %{public}ux%{public}u) exif='%{public}s'",
-                 w, h, out_img->original_width, out_img->original_height, out_img->exif_summary);
+                 "Decoded image %{public}ux%{public}u (orig %{public}ux%{public}u) cs='%{public}s' exif='%{public}s'",
+                 w, h, out_img->original_width, out_img->original_height,
+                 out_img->input_color_space, out_img->exif_summary);
     return 0;
 }
 
 } // namespace
 
 extern "C" {
+
+void spk_ohos_libraw_version(char* out_buf, uint32_t out_cap) {
+    if (!out_buf || out_cap == 0) return;
+#ifdef SPK_OHOS_HAS_LIBRAW
+    std::snprintf(out_buf, out_cap, "LibRaw %s (16-bit Linear ProPhoto)", LibRaw::version());
+#else
+    std::snprintf(out_buf, out_cap, "disabled");
+#endif
+}
 
 int32_t spk_ohos_probe_vulkan(spk_ohos_vulkan_info* out_info) {
     if (!out_info) return -1;
@@ -378,17 +889,64 @@ int32_t spk_ohos_decode_fd_to_f32(
         write_err(err_buf, err_cap, "invalid file descriptor");
         return -1;
     }
+
+    uint8_t hdr[16] = {0};
+    ssize_t hdr_n = pread(fd, hdr, sizeof(hdr), 0);
+    bool likely_raster = is_standard_raster_magic(hdr, hdr_n);
+
+#ifdef SPK_OHOS_HAS_LIBRAW
+    if (!likely_raster) {
+        char raw_err[256] = {0};
+        int32_t raw_rc = decode_raw_fd_to_f32(fd, max_long_edge, out_img, raw_err, sizeof(raw_err));
+        if (raw_rc == 0) {
+            return 0;
+        }
+        // If it was recognized as a real RAW file (not LIBRAW_FILE_UNSUPPORTED), report the RAW error directly
+        // unless it's a TIFF/container that OH_ImageSourceNative might still decode.
+        if (raw_rc != -10) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                         "LibRaw decode returned %{public}d: %{public}s; attempting ImageSource fallback",
+                         raw_rc, raw_err);
+            lseek(fd, 0, SEEK_SET);
+            OH_ImageSourceNative* fallback_src = nullptr;
+            if (OH_ImageSourceNative_CreateFromFd(fd, &fallback_src) == IMAGE_SUCCESS && fallback_src) {
+                char fb_err[128] = {0};
+                int32_t fb_rc = decode_image_source_to_f32(fallback_src, max_long_edge, out_img, fb_err, sizeof(fb_err));
+                OH_ImageSourceNative_Release(fallback_src);
+                if (fb_rc == 0) return 0;
+            }
+            write_err(err_buf, err_cap, raw_err);
+            return raw_rc;
+        }
+        lseek(fd, 0, SEEK_SET);
+    }
+#endif
+
     OH_ImageSourceNative* source = nullptr;
     Image_ErrorCode rc = OH_ImageSourceNative_CreateFromFd(fd, &source);
-    if (rc != IMAGE_SUCCESS || !source) {
+    if (rc == IMAGE_SUCCESS && source) {
+        int32_t status = decode_image_source_to_f32(source, max_long_edge, out_img, err_buf, err_cap);
+        OH_ImageSourceNative_Release(source);
+        if (status == 0) {
+            return 0;
+        }
+    } else {
         char msg[128];
         std::snprintf(msg, sizeof(msg), "OH_ImageSourceNative_CreateFromFd failed (%d)", int(rc));
         write_err(err_buf, err_cap, msg);
-        return -2;
     }
-    int32_t status = decode_image_source_to_f32(source, max_long_edge, out_img, err_buf, err_cap);
-    OH_ImageSourceNative_Release(source);
-    return status;
+
+#ifdef SPK_OHOS_HAS_LIBRAW
+    if (likely_raster) {
+        lseek(fd, 0, SEEK_SET);
+        char raw_err[256] = {0};
+        int32_t raw_rc = decode_raw_fd_to_f32(fd, max_long_edge, out_img, raw_err, sizeof(raw_err));
+        if (raw_rc == 0) {
+            return 0;
+        }
+    }
+#endif
+    return -2;
 }
 
 int32_t spk_ohos_decode_path_to_f32(
@@ -493,6 +1051,9 @@ int32_t spk_ohos_generate_sample_f32(
     out_img->height = height;
     out_img->original_width = width;
     out_img->original_height = height;
+    out_img->is_raw = 0;
+    out_img->input_is_linear = 0;
+    std::snprintf(out_img->input_color_space, sizeof(out_img->input_color_space), "sRGB");
     std::snprintf(out_img->exif_summary, sizeof(out_img->exif_summary), "Darkroom Demo · 50mm · f/2.0 · 1/250s · ISO 400");
     std::snprintf(out_img->exif_date, sizeof(out_img->exif_date), "2026:12:07 17:45:00");
     return 0;
@@ -508,23 +1069,130 @@ void spk_ohos_free_decoded(spk_ohos_decoded_image* img) {
     img->height = 0;
 }
 
+void spk_ohos_f32_rgb_to_display_rgba8(
+    const float* rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const char* input_color_space,
+    int32_t input_is_linear,
+    int32_t dst_is_p3,
+    uint8_t* out_rgba8
+) {
+    if (!rgb_f32 || !out_rgba8 || width == 0 || height == 0) return;
+    const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+
+    const bool src_prophoto = input_color_space && std::strcmp(input_color_space, "ProPhoto RGB") == 0;
+    const bool src_p3 = input_color_space && std::strcmp(input_color_space, "Display P3") == 0;
+    const bool src_adobe = input_color_space && std::strcmp(input_color_space, "Adobe RGB (1998)") == 0;
+    const bool dst_p3 = (dst_is_p3 != 0);
+
+    // Zero-cost fast path: source and destination match & already sRGB/P3-OETF encoded
+    if (!input_is_linear && ((src_p3 && dst_p3) || (!src_prophoto && !src_p3 && !src_adobe && !dst_p3))) {
+        for (size_t i = 0; i < n; ++i) {
+            float r = std::clamp(rgb_f32[3u * i + 0u], 0.0f, 1.0f);
+            float g = std::clamp(rgb_f32[3u * i + 1u], 0.0f, 1.0f);
+            float b = std::clamp(rgb_f32[3u * i + 2u], 0.0f, 1.0f);
+            out_rgba8[4u * i + 0u] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+            out_rgba8[4u * i + 1u] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+            out_rgba8[4u * i + 2u] = static_cast<uint8_t>(b * 255.0f + 0.5f);
+            out_rgba8[4u * i + 3u] = 255u;
+        }
+        return;
+    }
+
+    // 3x3 linear matrix from source primaries to destination primaries (Bradford D50->D65 for ProPhoto)
+    float m[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+    if (src_prophoto && dst_p3) {
+        // ProPhoto RGB (D50) Linear -> Display P3 (D65) Linear
+        const float pm[9] = {
+             1.632419f, -0.379592f, -0.252822f,
+            -0.153708f,  1.166721f, -0.013008f,
+             0.010384f, -0.062805f,  1.052426f
+        };
+        std::memcpy(m, pm, sizeof(m));
+    } else if (src_prophoto && !dst_p3) {
+        // ProPhoto RGB (D50) Linear -> sRGB (D65) Linear
+        const float pm[9] = {
+             2.034193f, -0.727420f, -0.306766f,
+            -0.228828f,  1.231754f, -0.002922f,
+            -0.008565f, -0.153269f,  1.161839f
+        };
+        std::memcpy(m, pm, sizeof(m));
+    } else if (src_p3 && !dst_p3) {
+        // Display P3 (D65) Linear -> sRGB (D65) Linear
+        const float pm[9] = {
+             1.224940f, -0.224940f,  0.000000f,
+            -0.042057f,  1.042057f,  0.000000f,
+            -0.019638f, -0.078636f,  1.098274f
+        };
+        std::memcpy(m, pm, sizeof(m));
+    } else if (!src_p3 && !src_adobe && dst_p3) {
+        // sRGB (D65) Linear -> Display P3 (D65) Linear
+        const float pm[9] = {
+             0.822462f,  0.177538f,  0.000000f,
+             0.033194f,  0.966806f,  0.000000f,
+             0.017083f,  0.072397f,  0.910520f
+        };
+        std::memcpy(m, pm, sizeof(m));
+    } else if (src_adobe && !dst_p3) {
+        // Adobe RGB (1998) Linear -> sRGB Linear
+        const float pm[9] = {
+             1.398355f, -0.398355f,  0.000000f,
+             0.000000f,  1.000000f,  0.000000f,
+             0.000000f, -0.042929f,  1.042929f
+        };
+        std::memcpy(m, pm, sizeof(m));
+    } else if (src_adobe && dst_p3) {
+        // Adobe RGB (1998) Linear -> Display P3 Linear
+        const float pm[9] = {
+             1.150094f, -0.150094f,  0.000000f,
+             0.046417f,  0.953583f,  0.000000f,
+             0.023888f,  0.026502f,  0.949610f
+        };
+        std::memcpy(m, pm, sizeof(m));
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        float r = rgb_f32[3u * i + 0u];
+        float g = rgb_f32[3u * i + 1u];
+        float b = rgb_f32[3u * i + 2u];
+        if (!input_is_linear) {
+            if (src_prophoto) {
+                r = prophoto_to_linear(r);
+                g = prophoto_to_linear(g);
+                b = prophoto_to_linear(b);
+            } else if (src_adobe) {
+                r = adobe_to_linear(r);
+                g = adobe_to_linear(g);
+                b = adobe_to_linear(b);
+            } else {
+                r = srgb_to_linear(r);
+                g = srgb_to_linear(g);
+                b = srgb_to_linear(b);
+            }
+        }
+        float dr = m[0] * r + m[1] * g + m[2] * b;
+        float dg = m[3] * r + m[4] * g + m[5] * b;
+        float db = m[6] * r + m[7] * g + m[8] * b;
+
+        out_rgba8[4u * i + 0u] = static_cast<uint8_t>(linear_to_srgb(dr) * 255.0f + 0.5f);
+        out_rgba8[4u * i + 1u] = static_cast<uint8_t>(linear_to_srgb(dg) * 255.0f + 0.5f);
+        out_rgba8[4u * i + 2u] = static_cast<uint8_t>(linear_to_srgb(db) * 255.0f + 0.5f);
+        out_rgba8[4u * i + 3u] = 255u;
+    }
+}
+
 void spk_ohos_f32_rgb_to_rgba8(
     const float* rgb_f32,
     uint32_t width,
     uint32_t height,
     uint8_t* out_rgba8
 ) {
-    if (!rgb_f32 || !out_rgba8 || width == 0 || height == 0) return;
-    size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
-    for (size_t i = 0; i < n; ++i) {
-        float r = std::clamp(rgb_f32[3u * i + 0u], 0.0f, 1.0f);
-        float g = std::clamp(rgb_f32[3u * i + 1u], 0.0f, 1.0f);
-        float b = std::clamp(rgb_f32[3u * i + 2u], 0.0f, 1.0f);
-        out_rgba8[4u * i + 0u] = static_cast<uint8_t>(r * 255.0f + 0.5f);
-        out_rgba8[4u * i + 1u] = static_cast<uint8_t>(g * 255.0f + 0.5f);
-        out_rgba8[4u * i + 2u] = static_cast<uint8_t>(b * 255.0f + 0.5f);
-        out_rgba8[4u * i + 3u] = 255u;
-    }
+    spk_ohos_f32_rgb_to_display_rgba8(rgb_f32, width, height, "sRGB", 0, 0, out_rgba8);
 }
 
 void spk_ohos_rgba16_to_rgba8(
@@ -570,8 +1238,8 @@ void spk_ohos_rgba16_histogram64(
             uint32_t r = src[4u * x + 0u];
             uint32_t g = src[4u * x + 1u];
             uint32_t b = src[4u * x + 2u];
-            uint32_t luma = (r * 54u + g * 183u + b * 19u) >> 8; // Rec.709 luma in 0..65535
-            uint32_t bin = luma >> 10; // 0..63
+            uint32_t luma = (r * 54u + g * 183u + b * 19u) >> 8;
+            uint32_t bin = luma >> 10;
             if (bin > 63u) bin = 63u;
             uint32_t v = ++raw_bins[bin];
             if (v > max_bin) max_bin = v;
@@ -779,6 +1447,7 @@ int32_t spk_ohos_pack_rgba16_to_fd(
     int32_t out_fd,
     const char* mime_type,
     uint8_t quality,
+    const char* output_color_space,
     char* err_buf,
     uint32_t err_cap
 ) {
@@ -813,9 +1482,20 @@ int32_t spk_ohos_pack_rgba16_to_fd(
         return -3;
     }
 
+    // Tag PixelMap with Display P3 or sRGB color space so ImagePacker embeds the matching ICC profile
+    const bool use_p3 = output_color_space && std::strcmp(output_color_space, "Display P3") == 0;
+    OH_NativeColorSpaceManager* cs_mgr = OH_NativeColorSpaceManager_CreateFromName(use_p3 ? DISPLAY_P3 : SRGB);
+    if (cs_mgr) {
+        Image_ErrorCode cs_rc = OH_PixelmapNative_SetColorSpaceNative(pixelmap, cs_mgr);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "Export PixelMap color space set to %{public}s (rc=%{public}d)",
+                     use_p3 ? "Display P3" : "sRGB", int(cs_rc));
+    }
+
     OH_ImagePackerNative* packer = nullptr;
     rc = OH_ImagePackerNative_Create(&packer);
     if (rc != IMAGE_SUCCESS || !packer) {
+        if (cs_mgr) OH_NativeColorSpaceManager_Destroy(cs_mgr);
         OH_PixelmapNative_Release(pixelmap);
         write_err(err_buf, err_cap, "OH_ImagePackerNative_Create failed");
         return -4;
@@ -825,6 +1505,7 @@ int32_t spk_ohos_pack_rgba16_to_fd(
     rc = OH_PackingOptions_Create(&pack_opts);
     if (rc != IMAGE_SUCCESS || !pack_opts) {
         OH_ImagePackerNative_Release(packer);
+        if (cs_mgr) OH_NativeColorSpaceManager_Destroy(cs_mgr);
         OH_PixelmapNative_Release(pixelmap);
         write_err(err_buf, err_cap, "OH_PackingOptions_Create failed");
         return -5;
@@ -840,6 +1521,7 @@ int32_t spk_ohos_pack_rgba16_to_fd(
     rc = OH_ImagePackerNative_PackToFileFromPixelmap(packer, pack_opts, pixelmap, out_fd);
     OH_PackingOptions_Release(pack_opts);
     OH_ImagePackerNative_Release(packer);
+    if (cs_mgr) OH_NativeColorSpaceManager_Destroy(cs_mgr);
     OH_PixelmapNative_Release(pixelmap);
 
     if (rc != IMAGE_SUCCESS) {
@@ -859,6 +1541,7 @@ int32_t spk_ohos_pack_rgba16_to_path(
     const char* out_path,
     const char* mime_type,
     uint8_t quality,
+    const char* output_color_space,
     char* err_buf,
     uint32_t err_cap
 ) {
@@ -872,7 +1555,7 @@ int32_t spk_ohos_pack_rgba16_to_path(
         return -2;
     }
     int32_t status = spk_ohos_pack_rgba16_to_fd(
-        rgba16, width, height, row_stride_px, fd, mime_type, quality, err_buf, err_cap
+        rgba16, width, height, row_stride_px, fd, mime_type, quality, output_color_space, err_buf, err_cap
     );
     close(fd);
     return status;
@@ -918,7 +1601,7 @@ int32_t spk_ohos_engine_smoke_test(
     const char* params =
         "{\"film_stock\":\"kodak_portra_400\",\"print_stock\":\"kodak_portra_endura\","
         "\"input_color_space\":\"sRGB\",\"input_cctf_decoding\":true,"
-        "\"output_color_space\":\"sRGB\",\"output_cctf_encoding\":true,"
+        "\"output_color_space\":\"Display P3\",\"output_cctf_encoding\":true,"
         "\"grain_active\":false,\"glare_active\":false}";
     char* open_json = nullptr;
     spk_session* session = spk_open(engine, &img, params, &open_json);
@@ -951,14 +1634,18 @@ int32_t spk_ohos_engine_smoke_test(
     }
     double mean = n > 0 ? static_cast<double>(sum) / (3.0 * static_cast<double>(n) * 65535.0) : 0.0;
 
+    char libraw_ver[64] = {0};
+    spk_ohos_libraw_version(libraw_ver, sizeof(libraw_ver));
+
     std::snprintf(
         out_json, out_cap,
         "{\"ok\":true,\"gpu\":\"%s\",\"vulkan\":\"%u.%u.%u\",\"maxStorageMB\":%llu,"
-        "\"renderedWidth\":%u,\"renderedHeight\":%u,\"elapsedMs\":%.2f,\"meanLuma\":%.4f}",
+        "\"renderedWidth\":%u,\"renderedHeight\":%u,\"elapsedMs\":%.2f,\"meanLuma\":%.4f,"
+        "\"outputColorSpace\":\"Display P3\",\"rawDecoder\":\"%s\"}",
         vk.device_name,
         vk.api_version_major, vk.api_version_minor, vk.api_version_patch,
         static_cast<unsigned long long>(vk.max_storage_buffer_range / (1024ull * 1024ull)),
-        res.width, res.height, res.elapsed_ms, mean
+        res.width, res.height, res.elapsed_ms, mean, libraw_ver
     );
 
     spk_result_free(&res);

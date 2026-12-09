@@ -89,11 +89,25 @@ target_link_libraries(spektralab_engine
         ${CMAKE_DL_LIBS}
 )
 
-# 4. HarmonyOS thin native I/O & Vulkan probe helper (libspk_ohos_io.so)
+# 4. Optional pinned LibRaw 0.22.2 static library for 16-bit linear camera RAW/DNG decoding
+set(SPEKTRALAB_DEPS_DIR "${REPO_ROOT}/tools/deps" CACHE PATH "External pinned dependencies directory")
+set(SPK_OHOS_LIBRAW_TARGET "")
+if(EXISTS "${SPEKTRALAB_DEPS_DIR}/LibRaw-0.22.2/libraw/libraw.h")
+    include("${UPSTREAM_ENGINE}/cmake/LibRaw.cmake")
+    set(SPK_OHOS_LIBRAW_TARGET spk_libraw)
+    message(STATUS "SpektraLab Harmony: LibRaw 0.22.2 enabled for 16-bit linear RAW/DNG decoding")
+else()
+    message(WARNING "SpektraLab Harmony: LibRaw 0.22.2 not found at ${SPEKTRALAB_DEPS_DIR}/LibRaw-0.22.2; run scripts/setup_libraw.ps1")
+endif()
+
+# 5. HarmonyOS thin native I/O, RAW decoder & Display P3 color manager helper (libspk_ohos_io.so)
 add_library(spk_ohos_io SHARED
     "${CMAKE_CURRENT_SOURCE_DIR}/src/spk_ohos_io.cpp"
 )
 target_compile_features(spk_ohos_io PUBLIC cxx_std_20)
+if(SPK_OHOS_LIBRAW_TARGET)
+    target_compile_definitions(spk_ohos_io PRIVATE SPK_OHOS_HAS_LIBRAW=1)
+endif()
 target_include_directories(spk_ohos_io
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -104,9 +118,11 @@ target_include_directories(spk_ohos_io
 target_link_libraries(spk_ohos_io
     PRIVATE
         spektralab_engine
+        ${SPK_OHOS_LIBRAW_TARGET}
         image_source
         pixelmap
         image_packer
+        native_color_space_manager
         hilog_ndk.z
         ${CMAKE_DL_LIBS}
 )

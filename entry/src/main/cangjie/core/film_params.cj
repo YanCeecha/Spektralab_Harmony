@@ -65,6 +65,11 @@ public class FilmParams {
     public var contrastMaskHighlights: Float64 = 0.0
     public var contrastMaskShadows: Float64 = 0.0
 
+    // Color Management (SHOOT input / PRINT output)
+    public var inputColorSpace: String = "sRGB"
+    public var inputCctfDecoding: Bool = true
+    public var outputColorSpace: String = "sRGB"
+
     // Mobile Vulkan execution guardrails
     // Mobile interactive canvas long edge (default 1120px = crisp 1:1 on phone display, ~7x faster than 3400px desktop preview)
     public var previewLongEdge: Int64 = 1120
@@ -127,6 +132,9 @@ public class FilmParams {
         p.contrastMaskActive = this.contrastMaskActive
         p.contrastMaskHighlights = this.contrastMaskHighlights
         p.contrastMaskShadows = this.contrastMaskShadows
+        p.inputColorSpace = this.inputColorSpace
+        p.inputCctfDecoding = this.inputCctfDecoding
+        p.outputColorSpace = this.outputColorSpace
         p.previewLongEdge = this.previewLongEdge
         p.striped = this.striped
         p.stripRows = this.stripRows
@@ -297,7 +305,7 @@ public class FilmParams {
     public func shootLayerSignature(forceStriped: Bool): String {
         let useStriped = (this.striped || forceStriped) && !this.overscanActive
         return "${this.filmStock}|${this.filmFormatMm}|${this.autoExposure}|${this.exposureCompensationEv}|" +
-            "${this.densityCurveGamma}|${this.geometryCropX}|${this.geometryCropY}|${this.geometryCropW}|" +
+            "${this.densityCurveGamma}|${this.inputColorSpace}|${this.inputCctfDecoding}|${this.geometryCropX}|${this.geometryCropY}|${this.geometryCropW}|" +
             "${this.geometryCropH}|${this.geometryRotationDeg}|${this.geometryQuarterTurns}|" +
             "${this.geometryFlipH}|${this.geometryFlipV}|${this.cameraFilter}|${this.diffusionActive}|" +
             "${this.diffusionFamily}|${this.diffusionStrength}|${this.grainActive}|${this.grainAmount}|" +
@@ -330,12 +338,14 @@ public class FilmParams {
         let effBlackCorr = if (isPositiveDirectScan) { false } else { this.scannerBlackCorrection }
         let boolStr = { b: Bool => if (b) { "true" } else { "false" } }
         let safeDate = escapeJsonStr(this.dateImprintText)
+        let safeInCs = escapeJsonStr(this.inputColorSpace)
+        let safeOutCs = escapeJsonStr(this.outputColorSpace)
         return "{" +
             "\"film_stock\":\"${this.filmStock}\"," +
             "\"print_stock\":\"${this.printStock}\"," +
-            "\"input_color_space\":\"sRGB\"," +
-            "\"input_cctf_decoding\":true," +
-            "\"output_color_space\":\"sRGB\"," +
+            "\"input_color_space\":\"${safeInCs}\"," +
+            "\"input_cctf_decoding\":${boolStr(this.inputCctfDecoding)}," +
+            "\"output_color_space\":\"${safeOutCs}\"," +
             "\"output_cctf_encoding\":true," +
             "\"auto_exposure\":${boolStr(this.autoExposure)}," +
             "\"exposure_compensation_ev\":${this.exposureCompensationEv}," +

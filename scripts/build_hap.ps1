@@ -7,6 +7,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Ensure pinned LibRaw 0.22.2 source is extracted and SHA-256 verified before CMake runs
+$librawHeader = Join-Path $PSScriptRoot "..\tools\deps\LibRaw-0.22.2\libraw\libraw.h"
+if (-not (Test-Path -LiteralPath $librawHeader)) {
+    & (Join-Path $PSScriptRoot "setup_libraw.ps1")
+}
+
 $env:DEVECO_SDK_HOME = Join-Path $DevEcoHome "sdk"
 $env:DEVECO_CANGJIE_PATH = $CangjieSdk
 $env:DEVECO_CANGJIE_HOME = $CangjieSdk

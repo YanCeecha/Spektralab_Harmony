@@ -75,12 +75,15 @@
 
 发挥 SpektraLab 相比普通“手机滤镜 App”的核心护城河——**基于真实物理光学与线性光数据的暗房还原**。
 
-### 4.1 相机 RAW（DNG / ARW / NEF / CR2 / RAF）16-bit 线性解码 `[P0]`
-- [ ] **交叉编译 LibRaw 0.22.2 至 OHOS `arm64-v8a`**：按上游 `third_party/SpektraLab/engine/cmake/LibRaw.cmake` 接入 LibRaw 0.22.2，实现 16-bit 线性相机 RAW 解码与系统文件选择器导入。
+### 4.1 相机 RAW（DNG / ARW / NEF / CR2 / CR3 / RAF）16-bit 线性解码 `[P0]`
+- [x] **交叉编译 LibRaw 0.22.2 至 OHOS `arm64-v8a`**：新增 `scripts/setup_libraw.ps1`（SHA-256 校验拉取官方 `LibRaw 0.22.2`）并通过上游 `third_party/SpektraLab/engine/cmake/LibRaw.cmake` 静态交叉编译进 `libspk_ohos_io.so`；支持文件头自动嗅探与 16-bit 线性 ProPhoto RGB 解码（匹配上游 `raw_decoder.cpp` 策略、48MP+ 自动半分辨率降内存、EXIF 与拍摄日期自动提取、纯仓颉 `ohos.ark_interop` 直调官方 `@ohos.file.picker.DocumentViewPicker` 及 `general.raw-image` 系统打开入口），已同步更新 `THIRD_PARTY_NOTICES.md` 与应用内 LGPL-2.1 许可声明，并于 nova 14 Pro 真机完成 16-bit Bayer DNG 实机导入、EXIF/日期后背自动曝光及分屏对比全链路验收。
 
 ### 4.2 Display P3 广色域与高动态真实色彩 `[P0]`
 - [x] **窗口级 Display P3 广色域启用**：`MainAbility` 自动检测 `mainWindow.isWideGamutSupported()` 并切换 `ColorSpace.WideGamut`（nova 14 Pro 实机验证 `wideGamut=true`，顶栏点亮绿色 `P3` 标识）。
-- [ ] **端到端 P3 渲染与导出色彩管理**：接入 `ohos.graphics.color_space_manager` 在引擎输入/输出与 `PixelMap` 端全链路支持 `Display P3` 切换。
+- [x] **端到端 P3 渲染与导出色彩管理**：
+  - **输入自动识别**：解码 JPEG/PNG/HEIF 时通过 `OH_PixelmapNative_GetColorSpaceNative` 自动识别 `Display P3` / `Adobe RGB (1998)` / `BT.709` / `BT.2020` / `sRGB`，RAW 自动标注线性 `ProPhoto RGB`（`input_cctf_decoding = false`）；
+  - **显示全链路广色域**：顶栏 `P3 / sRGB` 胶囊与导出面板支持实时切换输出色域（复用负片 `spk_reprint` 加速），原图对比（含线性 ProPhoto RAW Bradford 矩阵转换）与渲染帧均通过仓颉 `ohos.graphics.color_space_manager` 标记 `PixelMap.setColorSpace(DisplayP3 / Srgb)`；
+  - **导出 ICC 写入**：`spk_ohos_pack_rgba16_to_fd` 落盘前通过 `OH_NativeColorSpaceManager_CreateFromName(DISPLAY_P3 / SRGB)` + `OH_PixelmapNative_SetColorSpaceNative` 为导出 JPEG/PNG 写入对应色域 ICC。
 
 ### 4.3 完整释放上游物理暗房与光学特性 `[P1]`
 - [x] **Scene Latitude（RFC-023 场景宽容度物理映射）**：已对接 `spk_scene_latitude` 自动测量画面高光/阴影并拟合当前胶片 D-LogE 特性曲线肩部。
@@ -136,7 +139,7 @@
 |---|---|---|---|---|
 | **2.0-M1** | **沉浸式与真图闭环** | **已完成 & 真机验收** | 全屏沉浸式状态栏/避让区、纯净赏片模式、双指缩放平移手势、分屏卷帘对比、华为安全图库选图+EXIF解析+图库分享入口+相册顶置全分辨率导出（3072×4096）、1120px 10× 提速与 `spk_cancel` 瞬时打断、滑动胶囊 + `Swiper` 子菜单 | 实拍 12.6MP 照片导入与导出全链路通过，状态栏无白边，交互渲染 402–624ms，成片 4.74 MB 置顶华为图库 |
 | **2.0-M2** | **实用暗房工作流** | **核心已完成**（余缩略图预览条 & 实况窗批量导出） | 构图裁剪与拉直（含 XPAN 宽幅）、30 步 Undo/Redo 与 `Preferences` 持久化、6 套大师配方 + 自定义配方、RGB 三通道直方图、线性马达触感、一卷多图工作台（9 张入卷/整卷同步配方） | 裁剪+套用配方+撤销重做+整卷同步真机稳定运行，零崩溃与 OOM |
-| **2.0-M3** | **真实 RAW、广色域与 AI 局部物理加减光** | **进行中**（已完成 P3 窗口广色域 & RFC-023 `Scene Latitude`） | 交叉编译 LibRaw 0.22.2（支持华为专业模式 DNG 及主流相机 RAW）、Display P3 端到端色彩管理、`Scene Latitude` 宽容度映射、**端侧 AI 语义分割 × `spk_set_scene_layers` 物理局部加减光（`CoreVisionKit`）** | 导入真机专业模式 DNG 与相机 RAW，16-bit 线性光解码正常，一键压暗天空/提亮人像物理过渡自然、P3 色彩准确 |
+| **2.0-M3** | **真实 RAW、广色域与 AI 局部物理加减光** | **核心已真机验收**（nova 14 Pro 已通过 LibRaw 0.22.2 16-bit 线性 DNG 解码 + `DocumentViewPicker` + 端到端 Display P3 渲染/切换 + RFC-023 `Scene Latitude` 验收；余局部物理加减光） | 交叉编译 LibRaw 0.22.2（支持华为专业模式 DNG 及主流相机 RAW）、Display P3 端到端色彩管理、`Scene Latitude` 宽容度映射、**端侧 AI 语义分割 × 物理局部加减光** | 已于 nova 14 Pro 真机验收 16-bit Bayer DNG 导入、`ProPhoto RGB (线性 16-bit) → Display P3 (广色域 ICC)` 渲染、Bradford 分屏对比及 `P3 ↔ sRGB` 实时切换 |
 | **2.0-M4** | **鸿蒙全场景生态独创体验** | **部分已完成**（已落地 `distributed_kv_store` 配方同步 & `ohos.sensor` 物理测光表） | **「碰一碰」传胶卷配方（`ShareKit`）**、**跨端分布式接续（手机->平板/PC）与 `distributed_kv_store` 配方同步**、**纯仓颉原生双轨胶片相机（`CameraKit` + `sensor`）**、小艺意图（`IntentsKit`）与桌面胶卷盒卡片 | 两台华为设备轻碰互传胶片配方秒装卷；手机选图一键接续到平板大屏精修；胶片相机直拍直出 |
 | **2.0-M5** | **完整光学暗房与大师外设** | **核心光学已完成**（余 130 份全目录检索、M-Pencil & 16-bit 归档） | 真实 135/120 胶片齿孔片边（`HarmonyOS_Sans.ttf`）与自动 EXIF 石英日期后背、黑白物理 Wratten 滤镜 & 黑柔扩散滤镜、暗房漏光、130 份全量胶片搜索与收藏、**MatePad M-Pencil 压感物理遮光笔（`Penkit`）**、16-bit 归档导出 | 已实机导出带 `'26 12 06` EXIF 红层日期印记的真图并渲染 135 齿孔片基；后续补齐手写笔压感与 16-bit 归档 |
 

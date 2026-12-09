@@ -31,3 +31,10 @@ spektrafilm profiles, the LUTs and their direct derivatives, with Andrea Volpato
   LGPL-2.1 / CDDL-1.0; SpektraLab takes the LGPL-2.1 option. Its notices and the exact source are in
   `vendor/libraw/` (`LICENSE.LGPL`, `COPYRIGHT`, `SOURCE.md`) and in the app at
   `Contents/Resources/Licenses/LibRaw`; `engine/raw-helper/build-mac.sh` rebuilds the helper.
+- **LibRaw 0.22.2 (SpektraLab Harmony OHOS `arm64-v8a` build)**: official pinned release `0.22.2`
+  (SHA-256 `02275a04cf0d1477ab9fd7ee231ddea59e7b14497458da6e3ba957517d6655c7`, downloaded and verified
+  by `scripts/setup_libraw.ps1`, built via upstream `third_party/SpektraLab/engine/cmake/LibRaw.cmake`),
+  unmodified, statically linked into `libspk_ohos_io.so` for 16-bit linear ProPhoto RAW/DNG decoding on
+  HarmonyOS NEXT. Used under the **LGPL-2.1** license option (compatible with this application's
+  GPL-3.0-or-later license); its `LICENSE.LGPL` and `COPYRIGHT` notices are bundled in the HAP under
+  `rawfile/engine_resources/licenses/` and displayed in the in-app Open Source Licenses view.

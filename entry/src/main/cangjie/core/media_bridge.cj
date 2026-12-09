@@ -7,6 +7,8 @@ import kit.AbilityKit.UIAbilityContext
 import kit.AbilityKit.Want
 import kit.AbilityKit.WantValueType
 import kit.AbilityKit.AbilityResult
+import ohos.app.ability.ui_ability.Context
+import ohos.app.ability.ui_ability.SystemObjectInteropTypeToJS
 import kit.CoreFileKit.FileIo
 import kit.CoreFileKit.OpenMode
 import kit.CoreFileKit.getUriFromPath
@@ -22,8 +24,14 @@ import kit.MediaLibraryKit.PhotoCreationConfig
 import kit.MediaLibraryKit.PhotoType
 import kit.MediaLibraryKit.PhotoSubtype
 import kit.PerformanceAnalysisKit.Hilog
+import ohos.ark_interop.JSCallInfo
+import ohos.ark_interop.JSContext
+import ohos.ark_interop.JSRuntime
+import ohos.ark_interop.JSValue
 import ohos.business_exception.BusinessException
 import ohos.callback_invoke.Callback1Argument
+import ohos.graphics.color_space_manager.ColorSpace as GraphicsColorSpace
+import ohos.graphics.color_space_manager.create as createColorSpace
 import ohos_app_cangjie_entry.ffi.copyFdToFd
 
 class AssetsCreationCallback <: Callback1Argument<Array<String>> {
@@ -85,8 +93,48 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
 }
 
 public class MediaBridge {
-    // Convert RGBA8888 buffer into an ArkUI-displayable PixelMap
-    public static func createDisplayPixelMap(rgba8: Array<UInt8>, width: UInt32, height: UInt32): Option<PixelMap> {
+    private static var sharedJsRuntime: Option<JSRuntime> = None
+
+    private static func getJsContext(): JSContext {
+        match (sharedJsRuntime) {
+            case Some(rt) => return rt.mainContext
+            case None =>
+                let rt = JSRuntime()
+                let jsCtx = rt.mainContext
+                // System JS modules like @ohos.file.picker call console.info/error inside ArkTS;
+                // provide a lightweight console shim on globalThis for standalone JSRuntime.
+                jsCtx.postJSTask({ =>
+                    try {
+                        let globalObj = jsCtx.global
+                        if (globalObj.getProperty("console").isUndefined()) {
+                            let consoleObj = jsCtx.object()
+                            let logFn = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                                if (info.count > 0) {
+                                    Hilog.info(0xD0059E0, "SpektraLabJS", "%{public}s", [info[0].toString()])
+                                }
+                                return jsCtx.undefined().toJSValue()
+                            })
+                            consoleObj.setProperty("log", logFn.toJSValue())
+                            consoleObj.setProperty("info", logFn.toJSValue())
+                            consoleObj.setProperty("debug", logFn.toJSValue())
+                            consoleObj.setProperty("warn", logFn.toJSValue())
+                            consoleObj.setProperty("error", logFn.toJSValue())
+                            globalObj.setProperty("console", consoleObj.toJSValue())
+                        }
+                    } catch (_: Exception) {}
+                })
+                sharedJsRuntime = Some(rt)
+                return jsCtx
+        }
+    }
+
+    // Convert RGBA8888 buffer into a color-managed ArkUI-displayable PixelMap (Display P3 or sRGB)
+    public static func createDisplayPixelMap(
+        rgba8: Array<UInt8>,
+        width: UInt32,
+        height: UInt32,
+        isDisplayP3!: Bool = false
+    ): Option<PixelMap> {
         if (rgba8.size == 0 || width == 0 || height == 0) {
             return None
         }
@@ -100,6 +148,12 @@ public class MediaBridge {
                 scaleMode: ScaleMode.FitTargetSize
             )
             let pm = createPixelMap(rgba8, opts)
+            try {
+                let targetCs = if (isDisplayP3) { GraphicsColorSpace.DisplayP3 } else { GraphicsColorSpace.Srgb }
+                pm.setColorSpace(createColorSpace(targetCs))
+            } catch (csErr: Exception) {
+                Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["PixelMap.setColorSpace skipped: ${csErr.message}"])
+            }
             return Some(pm)
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["createPixelMap failed: ${e.message}"])
@@ -220,6 +274,69 @@ public class MediaBridge {
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["pickPhotosBatchFromGallery failed: ${e.message}"])
             onResult(Array<String>(), "无法拉起批量选图: ${e.message}")
+        }
+    }
+
+    // Open official HarmonyOS DocumentViewPicker (@ohos.file.picker) via pure Cangjie ohos.ark_interop
+    // so users can pick camera RAW / DNG / ARW / NEF / CR2 / CR3 / RAF files directly from Huawei Files.
+    public static func pickRawFile(
+        ctx: UIAbilityContext,
+        onResult: (Option<String>, String) -> Unit
+    ): Unit {
+        try {
+            let jsCtx = getJsContext()
+            jsCtx.postJSTask({ =>
+                try {
+                    var modVal = jsCtx.requireSystemNativeModule("file.picker")
+                    if (modVal.isUndefined() || modVal.isNull()) {
+                        modVal = jsCtx.requireArkModule("@ohos:file.picker")
+                    }
+                    let pickerMod = modVal.asObject()
+                    let docPickerCtor = pickerMod.getProperty("DocumentViewPicker").asClass()
+                    let baseCtx: Context = ctx
+                    let jsAbilityCtx = baseCtx.toJSValue(jsCtx)
+                    let docPicker = docPickerCtor.new(jsAbilityCtx).asObject()
+
+                    let opts = jsCtx.object()
+                    opts.setProperty("maxSelectNumber", jsCtx.number(Int32(1)).toJSValue())
+                    let suffixes = jsCtx.array([
+                        jsCtx.string("RAW|.dng,.arw,.nef,.cr2,.cr3,.raf,.orf,.rw2,.pef,.srw,.raw").toJSValue(),
+                        jsCtx.string("Images|.jpg,.jpeg,.png,.heic,.heif").toJSValue()
+                    ])
+                    opts.setProperty("fileSuffixFilters", suffixes.toJSValue())
+
+                    let promiseVal = docPicker.callMethod("select", [opts.toJSValue()])
+                    let promise = promiseVal.asPromise()
+                    let onOk = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                        if (info.count > 0 && info[0].isArray()) {
+                            let arr = info[0].asArray()
+                            if (arr.size > 0) {
+                                let uri = arr[0].toString()
+                                if (!uri.isEmpty()) {
+                                    Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["DocumentViewPicker selected RAW uri=${uri}"])
+                                    onResult(Some(uri), "")
+                                    return jsCtx.undefined().toJSValue()
+                                }
+                            }
+                        }
+                        onResult(None, "未选择 RAW 文件")
+                        return jsCtx.undefined().toJSValue()
+                    })
+                    let onErr = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                        let msg = if (info.count > 0) { info[0].toString() } else { "用户取消" }
+                        Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["DocumentViewPicker rejected: ${msg}"])
+                        onResult(None, "文件选择失败: ${msg}")
+                        return jsCtx.undefined().toJSValue()
+                    })
+                    promise.then(onOk, onRejected: Some(onErr))
+                } catch (e: Exception) {
+                    Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["DocumentViewPicker JS interop failed: ${e.message}"])
+                    onResult(None, "无法拉起系统文件选择器: ${e.message}")
+                }
+            })
+        } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["pickRawFile init JSRuntime failed: ${e.message}"])
+            onResult(None, "无法拉起系统文件选择器: ${e.message}")
         }
     }
 

@@ -13,6 +13,10 @@ typedef struct {
     uint32_t height;
     uint32_t original_width;
     uint32_t original_height;
+    int32_t  is_raw;
+    int32_t  input_is_linear;
+    char     input_color_space[32];
+    char     raw_decoder_info[64];
     char     exif_summary[192];
     char     exif_date[32];
 } spk_ohos_decoded_image;
@@ -35,8 +39,12 @@ typedef struct {
 /* Probe /system/lib64/libvulkan.so and fill GPU capability diagnostics. */
 int32_t spk_ohos_probe_vulkan(spk_ohos_vulkan_info* out_info);
 
-/* Decode JPEG/PNG/HEIF from fd using OH_ImageSourceNative (EXIF auto-oriented)
- * into tightly packed float32 RGB [0, 1] (3 channels).
+/* Query bundled LibRaw version string (or "disabled" if compiled without LibRaw). */
+void spk_ohos_libraw_version(char* out_buf, uint32_t out_cap);
+
+/* Decode JPEG/PNG/HEIF (via OH_ImageSourceNative with color space detection) or
+ * camera RAW/DNG/ARW/NEF/CR2/CR3/RAF/ORF/RW2 (via LibRaw 0.22.2 16-bit linear ProPhoto)
+ * from fd into tightly packed float32 RGB (3 channels).
  * max_long_edge == 0 decodes at full resolution; otherwise preserves aspect ratio. */
 int32_t spk_ohos_decode_fd_to_f32(
     int32_t fd,
@@ -66,7 +74,20 @@ int32_t spk_ohos_generate_sample_f32(
 /* Free rgb_f32 allocated by decode / generate helpers. */
 void spk_ohos_free_decoded(spk_ohos_decoded_image* img);
 
-/* Convert tightly-packed float32 RGB [0,1] into RGBA8888 (for showing original "Before" preview). */
+/* Convert tightly-packed float32 RGB into color-managed RGBA8888 for "Before" preview.
+ * Handles linear ProPhoto RGB (from LibRaw), Display P3, Adobe RGB, and sRGB sources,
+ * outputting either Display P3 (dst_is_p3 != 0) or sRGB (dst_is_p3 == 0) encoded RGBA8. */
+void spk_ohos_f32_rgb_to_display_rgba8(
+    const float* rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const char* input_color_space,
+    int32_t input_is_linear,
+    int32_t dst_is_p3,
+    uint8_t* out_rgba8
+);
+
+/* Legacy sRGB convenience wrapper (kept for compatibility). */
 void spk_ohos_f32_rgb_to_rgba8(
     const float* rgb_f32,
     uint32_t width,
@@ -125,7 +146,8 @@ int32_t spk_ohos_stamp_jpeg_exif(
     const char* date_time_original
 );
 
-/* Pack engine RGBA16 output directly to fd via OH_ImagePackerNative (image/jpeg or image/png). */
+/* Pack engine RGBA16 output directly to fd via OH_ImagePackerNative (image/jpeg or image/png),
+ * tagging the PixelMap with Display P3 or sRGB color space so ICC metadata is embedded. */
 int32_t spk_ohos_pack_rgba16_to_fd(
     const uint16_t* rgba16,
     uint32_t width,
@@ -134,11 +156,12 @@ int32_t spk_ohos_pack_rgba16_to_fd(
     int32_t out_fd,
     const char* mime_type,
     uint8_t quality,
+    const char* output_color_space,
     char* err_buf,
     uint32_t err_cap
 );
 
-/* Pack engine RGBA16 output to a filesystem path (creates/truncates file). */
+/* Pack engine RGBA16 output to a filesystem path (creates/truncates file) with color space tag. */
 int32_t spk_ohos_pack_rgba16_to_path(
     const uint16_t* rgba16,
     uint32_t width,
@@ -147,6 +170,7 @@ int32_t spk_ohos_pack_rgba16_to_path(
     const char* out_path,
     const char* mime_type,
     uint8_t quality,
+    const char* output_color_space,
     char* err_buf,
     uint32_t err_cap
 );
