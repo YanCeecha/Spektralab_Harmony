@@ -15,8 +15,10 @@ import ohos.base.launch
 import ohos_app_cangjie_entry.core.AppContextHolder
 import ohos_app_cangjie_entry.core.DarkroomStore
 import ohos_app_cangjie_entry.core.DistributedRecipeSync
+import ohos_app_cangjie_entry.core.FilmCanisterPayload
 import ohos_app_cangjie_entry.core.FilmParams
 import ohos_app_cangjie_entry.core.FilmRecipe
+import ohos_app_cangjie_entry.core.FilmShareBridge
 import ohos_app_cangjie_entry.core.FormatOption
 import ohos_app_cangjie_entry.core.HardwareLightMeter
 import ohos_app_cangjie_entry.core.HistoryStack
@@ -24,6 +26,7 @@ import ohos_app_cangjie_entry.core.LightMeterReading
 import ohos_app_cangjie_entry.core.MediaBridge
 import ohos_app_cangjie_entry.core.PhotoRollItem
 import ohos_app_cangjie_entry.core.PrintOption
+import ohos_app_cangjie_entry.core.RangefinderFilmCamera
 import ohos_app_cangjie_entry.core.RenderScheduler
 import ohos_app_cangjie_entry.core.RenderUpdate
 import ohos_app_cangjie_entry.core.ResourceSync
@@ -41,10 +44,16 @@ class EntryView {
     private let history: HistoryStack = HistoryStack()
     private let distributedSync: DistributedRecipeSync = DistributedRecipeSync()
     private let lightMeter: HardwareLightMeter = HardwareLightMeter()
+    private let shareBridge: FilmShareBridge = FilmShareBridge()
+    private let rangefinderCamera: RangefinderFilmCamera = RangefinderFilmCamera()
     private let tabSwiperController: SwiperController = SwiperController()
     private var params: FilmParams = FilmParams()
     private var renderedPixelMap: Option<PixelMap> = Option<PixelMap>.None
     private var originalPixelMap: Option<PixelMap> = Option<PixelMap>.None
+    private var lastRenderedRgba: Array<UInt8> = Array<UInt8>()
+    private var lastRenderedW: UInt32 = 0
+    private var lastRenderedH: UInt32 = 0
+    private var lastRenderedIsP3: Bool = false
     private var initialized: Bool = false
     private var currentExifDate: String = ""
     private var currentSourceWidth: UInt32 = 1280
@@ -181,13 +190,24 @@ class EntryView {
     @State var scannerWhiteCorr: Bool = true
     @State var scannerBlackCorr: Bool = true
 
-    // Recipes, Distributed Sync & Film Roll state
+    // Recipes, Distributed Sync, Knock-to-Share & Film Roll state
     @State var allRecipes: Array<FilmRecipe> = DarkroomStore.getBuiltInRecipes()
     @State var distributedSyncStatus: String = "正在连接鸿蒙分布式协同..."
     @State var distributedOnline: Bool = false
+    @State var knockShareReady: Bool = false
+    @State var knockShareStatus: String = "正在初始化鸿蒙碰一碰递胶卷..."
     @State var rollTitles: Array<String> = ["示例 #01"]
     @State var activeRollIndex: Int64 = 0
     @State var customRecipeCounter: Int64 = 1
+
+    // Pure-Cangjie Dual-Track Film Rangefinder Camera state
+    @State var cameraModalOpen: Bool = false
+    @State var cameraPreviewPixelMap: Option<PixelMap> = Option<PixelMap>.None
+    @State var hasCameraPreview: Bool = false
+    @State var cameraStatusText: String = "正在启动纯仓颉旁轴胶片相机..."
+    @State var cameraZoomRatio: Float64 = 1.0
+    @State var cameraFrontMode: Bool = false
+    @State var cameraShutterFlash: Bool = false
 
     // Export & Diagnostics state
     @State var exportIsPng: Bool = false
@@ -213,17 +233,42 @@ class EntryView {
         this.params.outputColorSpace = if (this.outputDisplayP3) { "Display P3" } else { "sRGB" }
         this.librawInfoText = getLibRawVersion()
         initPersistenceAndSync()
+        armKnockShareIfAvailable()
         bootstrapEngine()
     }
 
     public func aboutToDisappear(): Unit {
         lightMeter.stop()
+        shareBridge.disarmKnockToShare()
+        rangefinderCamera.stop()
+        releasePixelMap(cameraPreviewPixelMap)
+        cameraPreviewPixelMap = Option<PixelMap>.None
         AppContextHolder.setIncomingPhotoListener(Option<(String) -> Unit>.None)
         releasePixelMap(renderedPixelMap)
         releasePixelMap(originalPixelMap)
         renderedPixelMap = Option<PixelMap>.None
         originalPixelMap = Option<PixelMap>.None
         scheduler.shutdown()
+    }
+
+    private func armKnockShareIfAvailable(): Unit {
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                this.shareBridge.armKnockToShare(
+                    ctx,
+                    { =>
+                        let sub = "EV ${formatSigned2(this.exposureEv)} · Gamma ${formatFixed2(this.densityGamma)}"
+                        return (this.filmStockName, sub, this.params.clone(), this.lastRenderedRgba, this.lastRenderedW, this.lastRenderedH, this.lastRenderedIsP3)
+                    },
+                    { ready: Bool, msg: String =>
+                        launch {
+                            this.knockShareReady = ready
+                            this.knockShareStatus = msg
+                        }
+                    }
+                )
+            case None => ()
+        }
     }
 
     private func initPersistenceAndSync(): Unit {
@@ -549,7 +594,52 @@ class EntryView {
         this.rollTitles = list.toArray()
     }
 
+    private func applyIncomingFilmCanister(canister: FilmCanisterPayload): Unit {
+        triggerHapticTick(16)
+        recordUndoPoint()
+        let loaded = canister.params.clone()
+        loaded.dateImprintText = this.params.dateImprintText
+        loaded.inputColorSpace = this.params.inputColorSpace
+        loaded.inputCctfDecoding = this.params.inputCctfDecoding
+        loaded.outputColorSpace = this.params.outputColorSpace
+        if (loaded.overscanActive) {
+            loaded.applyOverscanGateCrop(loaded.overscanFormat, this.currentSourceWidth, this.currentSourceHeight)
+        } else if (loaded.cropPreset != "原比例") {
+            loaded.applyCropAspect(loaded.cropPreset, this.currentSourceWidth, this.currentSourceHeight)
+        }
+        this.params = loaded
+        syncUiStateFromParams()
+
+        // Also save friend's film canister into personal + distributed recipe library
+        let id = "shared_${DateTime.now().toUnixTimeStamp().toSeconds()}"
+        let rec = FilmRecipe(id, "好友 · ${canister.title}", canister.subtitle, 0x38BDF8, loaded.serializeRecipe(), false, this.distributedOnline)
+        let nextList = ArrayList<FilmRecipe>()
+        nextList.add(rec)
+        for (r in this.allRecipes) {
+            nextList.add(r)
+        }
+        this.allRecipes = nextList.toArray()
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                let snapshot = this.allRecipes
+                spawn {
+                    DarkroomStore.saveCustomRecipesLocal(ctx, snapshot)
+                    this.distributedSync.putRecipe(rec)
+                }
+            case None => ()
+        }
+        this.showToast("已装入好友递来的「${canister.title}」胶卷配方")
+        triggerRender(true)
+    }
+
     private func addAndOpenGalleryUri(uri: String): Unit {
+        // Check if the incoming file is a .spkfilm film canister shared via Knock-to-Share / Huawei Share
+        match (FilmShareBridge.tryReadCanisterFromUri(uri)) {
+            case Some(canister) =>
+                applyIncomingFilmCanister(canister)
+                return
+            case None => ()
+        }
         let idx = this.photoRoll.size + 1
         let numStr = if (idx < 10) { "0${idx}" } else { "${idx}" }
         let item = PhotoRollItem("roll_${idx}_${DateTime.now().toUnixTimeStamp().toMilliseconds()}", uri, false, "底片 #${numStr}", this.params)
@@ -642,6 +732,157 @@ class EntryView {
             "色彩输出已切换为 sRGB 标准色域 (通用网络分享)"
         })
         triggerRender(true)
+    }
+
+    private func shareCurrentFilmCanister(): Unit {
+        triggerHapticTick(12)
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                let sub = "EV ${formatSigned2(this.exposureEv)} · Gamma ${formatFixed2(this.densityGamma)}"
+                this.showToast("正在打包「${this.filmStockName}」胶卷配方卡片...")
+                this.shareBridge.openSystemShareSheet(
+                    ctx,
+                    this.filmStockName,
+                    sub,
+                    this.params.clone(),
+                    this.lastRenderedRgba,
+                    this.lastRenderedW,
+                    this.lastRenderedH,
+                    this.lastRenderedIsP3,
+                    { ok: Bool, msg: String =>
+                        launch {
+                            this.showToast(msg)
+                        }
+                    }
+                )
+            case None =>
+                this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func openRangefinderCamera(front!: Bool = false): Unit {
+        triggerHapticTick(10)
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                this.cameraModalOpen = true
+                this.cameraFrontMode = front
+                this.cameraZoomRatio = 1.0
+                this.cameraStatusText = "正在启动纯仓颉旁轴胶片取景器..."
+                if (!this.lightMeterActive) {
+                    this.toggleHardwareLightMeter(true)
+                }
+                this.rangefinderCamera.requestCameraPermissionAndStart(
+                    ctx,
+                    front,
+                    this.filmStockId,
+                    { pm: PixelMap =>
+                        launch {
+                            if (!this.cameraModalOpen) {
+                                this.releasePixelMap(Some(pm))
+                                return
+                            }
+                            let oldPm = this.cameraPreviewPixelMap
+                            this.cameraPreviewPixelMap = Some(pm)
+                            this.hasCameraPreview = true
+                            this.releasePixelMap(oldPm)
+                        }
+                    },
+                    { capturedUri: String =>
+                        launch {
+                            triggerHapticTick(18)
+                            this.closeRangefinderCamera()
+                            this.showToast("快门已触发 · 正在送入 81 波长 Vulkan 暗房显影...")
+                            this.addAndOpenGalleryUri(capturedUri)
+                        }
+                    },
+                    { ok: Bool, msg: String =>
+                        launch {
+                            this.cameraStatusText = msg
+                            if (!ok) {
+                                this.showToast(msg)
+                            }
+                        }
+                    }
+                )
+            case None =>
+                this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func closeRangefinderCamera(): Unit {
+        this.cameraModalOpen = false
+        this.hasCameraPreview = false
+        this.cameraShutterFlash = false
+        this.rangefinderCamera.stop()
+        let pmToRelease = this.cameraPreviewPixelMap
+        // Defer PixelMap release slightly so ArkUI cleanly unmounts Image node first
+        spawn {
+            sleep(Duration.millisecond * 180)
+            launch {
+                if (!this.cameraModalOpen) {
+                    this.cameraPreviewPixelMap = Option<PixelMap>.None
+                }
+            }
+            this.releasePixelMap(pmToRelease)
+        }
+    }
+
+    private func triggerRangefinderShutter(): Unit {
+        triggerHapticTick(16)
+        this.cameraShutterFlash = true
+        this.cameraStatusText = "快门捕获中 · 即将送入物理显影..."
+        this.rangefinderCamera.triggerShutter()
+        spawn {
+            sleep(Duration.millisecond * 140)
+            launch {
+                this.cameraShutterFlash = false
+            }
+        }
+    }
+
+    private func captureWithXmageDirect(): Unit {
+        triggerHapticTick(10)
+        let wasModal = this.cameraModalOpen
+        if (wasModal) {
+            this.closeRangefinderCamera()
+        }
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                MediaBridge.captureWithXmageCamera(ctx, { uriOpt: Option<String>, msg: String =>
+                    match (uriOpt) {
+                        case Some(uri) =>
+                            launch {
+                                this.showToast("XMAGE 原画已捕获 · 送入 81 波长物理暗房显影...")
+                                this.addAndOpenGalleryUri(uri)
+                            }
+                        case None =>
+                            if (!msg.isEmpty() && msg != "已取消拍摄") {
+                                launch {
+                                    this.showToast(msg)
+                                }
+                            }
+                    }
+                })
+            case None =>
+                this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func selectCameraFilm(stockId: String): Unit {
+        match (StockCatalog.findFilm(stockId)) {
+            case Some(s) =>
+                triggerHapticTick(8)
+                this.params.selectFilm(s)
+                syncUiStateFromParams()
+                this.rangefinderCamera.setFilmStock(s.id)
+            case None => ()
+        }
+    }
+
+    private func toggleCameraZoom(): Unit {
+        triggerHapticTick(8)
+        let nextZoom = if (this.cameraZoomRatio < 1.5) { 2.0 } else { 1.0 }
+        this.cameraZoomRatio = this.rangefinderCamera.setZoomRatio(nextZoom)
     }
 
     private func importBatchRoll(): Unit {
@@ -743,6 +984,10 @@ class EntryView {
     private func handleRenderUpdate(upd: RenderUpdate): Unit {
         let frameIsP3 = (upd.frame.outputColorSpace == "Display P3")
         let pmOpt = MediaBridge.createDisplayPixelMap(upd.frame.rgba8, upd.frame.width, upd.frame.height, isDisplayP3: frameIsP3)
+        this.lastRenderedRgba = upd.frame.rgba8
+        this.lastRenderedW = upd.frame.width
+        this.lastRenderedH = upd.frame.height
+        this.lastRenderedIsP3 = frameIsP3
         let badge = if (upd.tier == "lut") {
             "LUT ⚡"
         } else if (upd.frame.reprint) {
@@ -1583,6 +1828,16 @@ class EntryView {
                         }
 
                         Row {
+                            Button("拍摄")
+                                .fontSize(11)
+                                .fontWeight(FontWeight.Medium)
+                                .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                                .borderRadius(14)
+                                .height(28)
+                                .padding(left: 10, right: 10)
+                                .onClick({ _ => this.openRangefinderCamera(front: false) })
+
                             Button(if (this.splitWipeMode) { "退出分屏" } else { "分屏" })
                                 .fontSize(11)
                                 .fontColor(Color(if (this.splitWipeMode) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
@@ -1590,6 +1845,7 @@ class EntryView {
                                 .borderRadius(14)
                                 .height(28)
                                 .padding(left: 10, right: 10)
+                                .margin(left: 5)
                                 .onClick({ _ => this.toggleSplitWipe() })
 
                             Button(if (this.showBefore) { "原图" } else { "对比" })
@@ -2862,11 +3118,11 @@ class EntryView {
             .alignItems(HorizontalAlign.Start)
             .margin(bottom: 10)
 
-            // 2. Darkroom Film Recipes + HarmonyOS Distributed KV Sync Card
+            // 2. Darkroom Film Recipes + HarmonyOS Distributed KV Sync & Knock-to-Share Card
             Column {
                 Row {
                     Column {
-                        Text("暗房胶片配方 · 鸿蒙分布式同步")
+                        Text("暗房配方 · 分布式 & 碰一碰递胶卷")
                             .fontSize(12)
                             .fontWeight(FontWeight.Bold)
                             .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
@@ -2874,18 +3130,35 @@ class EntryView {
                             .fontSize(9)
                             .fontColor(Color(if (this.distributedOnline) { DarkroomTheme.SUCCESS } else { DarkroomTheme.TEXT_MUTED }))
                             .margin(top: 2)
+                        Text(this.knockShareStatus)
+                            .fontSize(9)
+                            .fontColor(Color(if (this.knockShareReady) { DarkroomTheme.ACCENT } else { DarkroomTheme.TEXT_MUTED }))
+                            .margin(top: 1)
                     }
                     .alignItems(HorizontalAlign.Start)
 
-                    Button("+ 保存配方")
-                        .fontSize(10)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(Color(DarkroomTheme.BG_ROOT))
-                        .backgroundColor(Color(DarkroomTheme.SUCCESS))
-                        .borderRadius(12)
-                        .height(26)
-                        .padding(left: 10, right: 10)
-                        .onClick({ _ => this.saveCurrentAsCustomRecipe() })
+                    Row {
+                        Button("递胶卷")
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(DarkroomTheme.BG_ROOT))
+                            .backgroundColor(Color(DarkroomTheme.ACCENT))
+                            .borderRadius(12)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .onClick({ _ => this.shareCurrentFilmCanister() })
+
+                        Button("+ 保存")
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(DarkroomTheme.BG_ROOT))
+                            .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                            .borderRadius(12)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .margin(left: 5)
+                            .onClick({ _ => this.saveCurrentAsCustomRecipe() })
+                    }
                 }
                 .width(100.percent)
                 .justifyContent(FlexAlign.SpaceBetween)
@@ -3258,48 +3531,251 @@ class EntryView {
         .backgroundColor(Color(DarkroomTheme.BG_PANEL))
     }
 
-    func build() {
+    @Builder
+    func buildRangefinderCameraOverlay() {
         Column {
-            if (!this.immersiveMode) {
-                buildTopBar()
+            // Rangefinder Top HUD Bar
+            Row {
+                Button("返回暗房")
+                    .fontSize(11)
+                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                    .borderRadius(14)
+                    .height(30)
+                    .padding(left: 11, right: 11)
+                    .onClick({ _ => this.closeRangefinderCamera() })
+
+                Column {
+                    Text("${this.filmStockName}")
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.ACCENT))
+                    Text(if (this.lightMeterActive) { "${this.meterLuxText} · ${this.meterEvText}" } else { this.cameraStatusText })
+                        .fontSize(9)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                        .margin(top: 1)
+                }
+                .alignItems(HorizontalAlign.Center)
+
+                Button(if (this.cameraFrontMode) { "后摄" } else { "前摄" })
+                    .fontSize(11)
+                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                    .borderRadius(14)
+                    .height(30)
+                    .padding(left: 11, right: 11)
+                    .onClick({ _ => this.openRangefinderCamera(front: !this.cameraFrontMode) })
             }
+            .width(100.percent)
+            .padding(left: 14, right: 14, top: this.topInsetVp + 8.0, bottom: 10.0)
+            .justifyContent(FlexAlign.SpaceBetween)
+            .alignItems(VerticalAlign.Center)
 
-            if (this.isWideLayout) {
-                Row {
-                    Column {
-                        buildCanvasPane()
+            // Live Film LUT Viewfinder Viewport with Rangefinder Framelines
+            Stack(alignContent: Alignment.Center) {
+                if (this.hasCameraPreview) {
+                    if (let Some(camPm) <- this.cameraPreviewPixelMap) {
+                        Image(camPm)
+                            .width(100.percent)
+                            .height(100.percent)
+                            .objectFit(ImageFit.Cover)
                     }
-                    .layoutWeight(1)
-                    .height(100.percent)
+                } else {
+                    Column {
+                        LoadingProgress()
+                            .width(34)
+                            .height(34)
+                            .color(Color(DarkroomTheme.ACCENT))
+                        Text(this.cameraStatusText)
+                            .fontSize(12)
+                            .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                            .margin(top: 10)
+                    }
+                    .alignItems(HorizontalAlign.Center)
+                }
 
-                    if (!this.immersiveMode) {
-                        Column {
-                            buildControlDeck()
-                        }
-                        .width(380)
+                // Subtle Rangefinder Center Focus Patch & Meter Readout
+                Column {
+                    Row {
+                        Text("35mm RANGEFINDER · LIVE FILM LUT")
+                            .fontSize(9)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(Color(DarkroomTheme.ACCENT))
+                            .padding(left: 8, right: 8, top: 3, bottom: 3)
+                            .backgroundColor(Color(0x9907080A))
+                            .borderRadius(8)
+                    }
+                    .width(100.percent)
+                    .justifyContent(FlexAlign.Center)
+                    .padding(top: 10)
+
+                    Column {}
+                        .width(42)
+                        .height(28)
+                        .borderWidth(1)
+                        .borderColor(Color(0x88E59A3C))
+                        .borderRadius(2)
+
+                    Row {
+                        Text(if (this.lightMeterActive) { this.meterShutterText } else { "测光就绪 · 实拍直出 81 波长物理暗房" })
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            .padding(left: 9, right: 9, top: 3, bottom: 3)
+                            .backgroundColor(Color(0x9907080A))
+                            .borderRadius(8)
+                    }
+                    .width(100.percent)
+                    .justifyContent(FlexAlign.Center)
+                    .padding(bottom: 10)
+                }
+                .width(100.percent)
+                .height(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .alignItems(HorizontalAlign.Center)
+
+                if (this.cameraShutterFlash) {
+                    Column {}
+                        .width(100.percent)
                         .height(100.percent)
+                        .backgroundColor(Color(0xCCFFFFFF))
+                }
+            }
+            .width(100.percent)
+            .layoutWeight(1)
+            .backgroundColor(Color(0xFF040507))
+            .clip(true)
+
+            // Bottom Mechanical Deck: Quick Film Strip + Zoom + Shutter + XMAGE Pro
+            Column {
+                Scroll {
+                    Row {
+                        ForEach(
+                            ["kodak_portra_400", "kodak_gold_200", "cinestill_800t", "fujifilm_pro_400h", "fujifilm_velvia_50", "kodak_trix_400"],
+                            itemGenerator: { sid: String, _: Int64 =>
+                                Button(match (StockCatalog.findFilm(sid)) {
+                                    case Some(s) => s.displayName
+                                    case None => sid
+                                })
+                                    .fontSize(10)
+                                    .fontColor(Color(if (this.filmStockId == sid) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                    .backgroundColor(Color(if (this.filmStockId == sid) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_CARD }))
+                                    .borderRadius(12)
+                                    .height(28)
+                                    .padding(left: 10, right: 10)
+                                    .margin(right: 6)
+                                    .onClick({ _ => this.selectCameraFilm(sid) })
+                            },
+                            keyGenerator: { sid: String, _: Int64 => sid }
+                        )
                     }
                 }
-                .layoutWeight(1)
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
                 .width(100.percent)
-            } else {
-                Column {
+                .margin(bottom: 14)
+
+                Row {
+                    Button("${formatFixed1(this.cameraZoomRatio)}×")
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                        .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                        .borderRadius(20)
+                        .width(56)
+                        .height(40)
+                        .onClick({ _ => this.toggleCameraZoom() })
+
+                    // Mechanical Film Camera Shutter Release
                     Column {
-                        buildCanvasPane()
+                        Column {}
+                            .width(54)
+                            .height(54)
+                            .borderRadius(27)
+                            .backgroundColor(Color(DarkroomTheme.ACCENT))
+                    }
+                    .width(68)
+                    .height(68)
+                    .borderRadius(34)
+                    .borderWidth(3)
+                    .borderColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .justifyContent(FlexAlign.Center)
+                    .alignItems(HorizontalAlign.Center)
+                    .onClick({ _ => this.triggerRangefinderShutter() })
+
+                    Button("XMAGE")
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.BG_ROOT))
+                        .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                        .borderRadius(20)
+                        .height(40)
+                        .padding(left: 12, right: 12)
+                        .onClick({ _ => this.captureWithXmageDirect() })
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceEvenly)
+                .alignItems(VerticalAlign.Center)
+            }
+            .width(100.percent)
+            .padding(left: 14, right: 14, top: 12.0, bottom: this.bottomInsetVp + 18.0)
+            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+        }
+        .width(100.percent)
+        .height(100.percent)
+        .backgroundColor(Color(DarkroomTheme.BG_ROOT))
+    }
+
+    func build() {
+        Stack(alignContent: Alignment.TopStart) {
+            Column {
+                if (!this.immersiveMode) {
+                    buildTopBar()
+                }
+
+                if (this.isWideLayout) {
+                    Row {
+                        Column {
+                            buildCanvasPane()
+                        }
+                        .layoutWeight(1)
+                        .height(100.percent)
+
+                        if (!this.immersiveMode) {
+                            Column {
+                                buildControlDeck()
+                            }
+                            .width(380)
+                            .height(100.percent)
+                        }
                     }
                     .layoutWeight(1)
                     .width(100.percent)
-
-                    if (!this.immersiveMode) {
+                } else {
+                    Column {
                         Column {
-                            buildControlDeck()
+                            buildCanvasPane()
                         }
-                        .height(47.percent)
+                        .layoutWeight(1)
                         .width(100.percent)
+
+                        if (!this.immersiveMode) {
+                            Column {
+                                buildControlDeck()
+                            }
+                            .height(47.percent)
+                            .width(100.percent)
+                        }
                     }
+                    .layoutWeight(1)
+                    .width(100.percent)
                 }
-                .layoutWeight(1)
-                .width(100.percent)
+            }
+            .width(100.percent)
+            .height(100.percent)
+            .backgroundColor(Color(DarkroomTheme.BG_ROOT))
+
+            if (this.cameraModalOpen) {
+                buildRangefinderCameraOverlay()
             }
         }
         .width(100.percent)

@@ -122,6 +122,9 @@ target_link_libraries(spk_ohos_io
         image_source
         pixelmap
         image_packer
+        image_receiver
+        ohimage
+        native_buffer
         native_color_space_manager
         hilog_ndk.z
         ${CMAKE_DL_LIBS}

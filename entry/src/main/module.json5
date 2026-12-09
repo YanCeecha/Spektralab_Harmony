@@ -16,6 +16,16 @@
         "name": "ohos.permission.VIBRATE"
       },
       {
+        "name": "ohos.permission.CAMERA",
+        "reason": "$string:camera_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
         "name": "ohos.permission.DISTRIBUTED_DATASYNC",
         "reason": "$string:distributed_datasync_reason",
         "usedScene": {
@@ -36,6 +46,7 @@
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "continuable": true,
         "skills": [
           {
             "entities": [
@@ -59,6 +70,11 @@
               {
                 "scheme": "file",
                 "utd": "general.raw-image",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "general.plain-text",
                 "maxFileSupported": 1
               }
             ]

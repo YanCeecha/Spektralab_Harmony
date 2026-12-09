@@ -2,7 +2,9 @@
 #include "spektralab/spk_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -18,9 +21,12 @@
 
 #include <hilog/log.h>
 #include <multimedia/image_framework/image/image_common.h>
+#include <multimedia/image_framework/image/image_native.h>
 #include <multimedia/image_framework/image/image_packer_native.h>
+#include <multimedia/image_framework/image/image_receiver_native.h>
 #include <multimedia/image_framework/image/image_source_native.h>
 #include <multimedia/image_framework/image/pixelmap_native.h>
+#include <native_buffer/native_buffer.h>
 #include <native_color_space_manager/native_color_space_manager.h>
 #include <sensors/vibrator_type.h>
 #include <vulkan/vulkan_core.h>
@@ -1559,6 +1565,607 @@ int32_t spk_ohos_pack_rgba16_to_path(
     );
     close(fd);
     return status;
+}
+
+void spk_ohos_nv21_film_preview_rgba8(
+    const uint8_t* nv21,
+    uint32_t nv21_len,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t row_stride,
+    int32_t rotation_deg,
+    int32_t mirror_h,
+    int32_t film_style,
+    uint32_t step,
+    uint8_t* out_rgba8,
+    uint32_t* out_w,
+    uint32_t* out_h
+) {
+    if (!nv21 || !out_rgba8 || src_w < 2 || src_h < 2) return;
+    uint32_t stride = row_stride >= src_w ? row_stride : src_w;
+    uint32_t s = (step >= 2u) ? 2u : 1u;
+    size_t y_plane_bytes = static_cast<size_t>(stride) * static_cast<size_t>(src_h);
+    const bool has_uv = (nv21_len >= y_plane_bytes + (static_cast<size_t>(stride) * (src_h / 2u)));
+    const uint8_t* uv_plane = has_uv ? (nv21 + y_plane_bytes) : nullptr;
+
+    int rot = ((rotation_deg % 360) + 360) % 360;
+    uint32_t dw = (rot == 90 || rot == 270) ? (src_h / s) : (src_w / s);
+    uint32_t dh = (rot == 90 || rot == 270) ? (src_w / s) : (src_h / s);
+    if (out_w) *out_w = dw;
+    if (out_h) *out_h = dh;
+
+    // Gentle film S-curve helper in [0, 1]
+    auto s_curve = [](float x, float contrast) -> float {
+        x = std::clamp(x, 0.0f, 1.0f);
+        float c = (x - 0.5f) * contrast + 0.5f;
+        // Soft highlight shoulder roll-off
+        float y = c / (1.0f + std::max(0.0f, c - 0.85f) * 0.65f);
+        return std::clamp(y, 0.0f, 1.0f);
+    };
+
+    for (uint32_t oy = 0; oy < dh; ++oy) {
+        uint8_t* dst_row = out_rgba8 + static_cast<size_t>(oy) * dw * 4u;
+        for (uint32_t ox = 0; ox < dw; ++ox) {
+            uint32_t mx = mirror_h ? (dw - 1u - ox) : ox;
+            uint32_t sx = 0, sy = 0;
+            if (rot == 90) {
+                sx = oy * s;
+                sy = (src_h - 1u) - mx * s;
+            } else if (rot == 270) {
+                sx = (src_w - 1u) - oy * s;
+                sy = mx * s;
+            } else if (rot == 180) {
+                sx = (src_w - 1u) - mx * s;
+                sy = (src_h - 1u) - oy * s;
+            } else {
+                sx = mx * s;
+                sy = oy * s;
+            }
+            if (sx >= src_w) sx = src_w - 1u;
+            if (sy >= src_h) sy = src_h - 1u;
+
+            float Y = static_cast<float>(nv21[static_cast<size_t>(sy) * stride + sx]);
+            float R = Y, G = Y, B = Y;
+            if (uv_plane) {
+                size_t uv_off = static_cast<size_t>(sy >> 1) * stride + (sx & ~1u);
+                float V = static_cast<float>(uv_plane[uv_off + 0u]) - 128.0f;
+                float U = static_cast<float>(uv_plane[uv_off + 1u]) - 128.0f;
+                R = Y + 1.402f * V;
+                G = Y - 0.344136f * U - 0.714136f * V;
+                B = Y + 1.772f * U;
+            }
+
+            float r = std::clamp(R * (1.0f / 255.0f), 0.0f, 1.0f);
+            float g = std::clamp(G * (1.0f / 255.0f), 0.0f, 1.0f);
+            float b = std::clamp(B * (1.0f / 255.0f), 0.0f, 1.0f);
+
+            // Real-time calibrated film viewfinder emulation matching loaded emulsion family
+            if (film_style == 1) {
+                // Kodak Portra: warm creamy highlights, gentle pastel contrast
+                r = s_curve(r * 1.04f + 0.015f, 0.96f);
+                g = s_curve(g * 1.01f + 0.010f, 0.96f);
+                b = s_curve(b * 0.95f + 0.018f, 0.95f);
+            } else if (film_style == 2) {
+                // Kodak Gold / Ultramax: nostalgic golden amber warmth & punch
+                r = s_curve(r * 1.09f + 0.012f, 1.08f);
+                g = s_curve(g * 1.02f + 0.005f, 1.06f);
+                b = s_curve(b * 0.87f + 0.010f, 1.05f);
+            } else if (film_style == 3) {
+                // CineStill 800T / Tungsten: cool teal-cyan shadows, glowing highlights
+                float hi = std::max(0.0f, r - 0.78f);
+                r = s_curve(r * 0.96f + hi * 0.35f, 1.12f);
+                g = s_curve(g * 1.01f + 0.012f, 1.08f);
+                b = s_curve(b * 1.12f + 0.025f, 1.04f);
+            } else if (film_style == 4) {
+                // Fujifilm Pro / Superia: cool-emerald greens & luminous skin tones
+                r = s_curve(r * 0.98f + 0.008f, 1.02f);
+                g = s_curve(g * 1.05f + 0.012f, 1.02f);
+                b = s_curve(b * 1.03f + 0.010f, 1.00f);
+            } else if (film_style == 5) {
+                // E-6 Slide (Velvia / Ektachrome): high micro-contrast & rich chromaticity
+                float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                r = s_curve(luma + (r - luma) * 1.24f, 1.18f);
+                g = s_curve(luma + (g - luma) * 1.20f, 1.18f);
+                b = s_curve(luma + (b - luma) * 1.26f, 1.16f);
+            } else if (film_style == 6) {
+                // Classic Panchromatic B&W (Tri-X / HP5 / Acros)
+                float bw = s_curve(0.28f * r + 0.60f * g + 0.12f * b, 1.22f);
+                r = bw;
+                g = bw;
+                b = bw;
+            }
+
+            dst_row[4u * ox + 0u] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+            dst_row[4u * ox + 1u] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+            dst_row[4u * ox + 2u] = static_cast<uint8_t>(b * 255.0f + 0.5f);
+            dst_row[4u * ox + 3u] = 255u;
+        }
+    }
+}
+
+int32_t spk_ohos_pack_rgba8_to_jpeg_path(
+    const uint8_t* rgba8,
+    uint32_t width,
+    uint32_t height,
+    const char* out_path,
+    uint8_t quality,
+    int32_t is_display_p3,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (!rgba8 || width == 0 || height == 0 || !out_path || !*out_path) {
+        write_err(err_buf, err_cap, "invalid rgba8 pack arguments");
+        return -1;
+    }
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        write_err(err_buf, err_cap, "open(out_path) failed");
+        return -2;
+    }
+
+    size_t rgba8_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    OH_Pixelmap_InitializationOptions* pm_opts = nullptr;
+    Image_ErrorCode rc = OH_PixelmapInitializationOptions_Create(&pm_opts);
+    if (rc != IMAGE_SUCCESS || !pm_opts) {
+        close(fd);
+        write_err(err_buf, err_cap, "OH_PixelmapInitializationOptions_Create failed");
+        return -3;
+    }
+    OH_PixelmapInitializationOptions_SetWidth(pm_opts, width);
+    OH_PixelmapInitializationOptions_SetHeight(pm_opts, height);
+    OH_PixelmapInitializationOptions_SetPixelFormat(pm_opts, PIXEL_FORMAT_RGBA_8888);
+    OH_PixelmapInitializationOptions_SetSrcPixelFormat(pm_opts, PIXEL_FORMAT_RGBA_8888);
+    OH_PixelmapInitializationOptions_SetAlphaType(pm_opts, PIXELMAP_ALPHA_TYPE_OPAQUE);
+
+    OH_PixelmapNative* pixelmap = nullptr;
+    rc = OH_PixelmapNative_CreatePixelmap(const_cast<uint8_t*>(rgba8), rgba8_bytes, pm_opts, &pixelmap);
+    OH_PixelmapInitializationOptions_Release(pm_opts);
+    if (rc != IMAGE_SUCCESS || !pixelmap) {
+        close(fd);
+        write_err(err_buf, err_cap, "OH_PixelmapNative_CreatePixelmap failed");
+        return -4;
+    }
+
+    OH_NativeColorSpaceManager* cs_mgr = OH_NativeColorSpaceManager_CreateFromName(is_display_p3 ? DISPLAY_P3 : SRGB);
+    if (cs_mgr) {
+        OH_PixelmapNative_SetColorSpaceNative(pixelmap, cs_mgr);
+    }
+
+    OH_ImagePackerNative* packer = nullptr;
+    rc = OH_ImagePackerNative_Create(&packer);
+    if (rc != IMAGE_SUCCESS || !packer) {
+        if (cs_mgr) OH_NativeColorSpaceManager_Destroy(cs_mgr);
+        OH_PixelmapNative_Release(pixelmap);
+        close(fd);
+        write_err(err_buf, err_cap, "OH_ImagePackerNative_Create failed");
+        return -5;
+    }
+
+    OH_PackingOptions* pack_opts = nullptr;
+    rc = OH_PackingOptions_Create(&pack_opts);
+    if (rc != IMAGE_SUCCESS || !pack_opts) {
+        OH_ImagePackerNative_Release(packer);
+        if (cs_mgr) OH_NativeColorSpaceManager_Destroy(cs_mgr);
+        OH_PixelmapNative_Release(pixelmap);
+        close(fd);
+        write_err(err_buf, err_cap, "OH_PackingOptions_Create failed");
+        return -6;
+    }
+
+    std::string mime_str = "image/jpeg";
+    Image_MimeType mime{const_cast<char*>(mime_str.c_str()), mime_str.size()};
+    OH_PackingOptions_SetMimeType(pack_opts, &mime);
+    OH_PackingOptions_SetQuality(pack_opts, quality > 100 ? 100 : quality);
+
+    rc = OH_ImagePackerNative_PackToFileFromPixelmap(packer, pack_opts, pixelmap, fd);
+    OH_PackingOptions_Release(pack_opts);
+    OH_ImagePackerNative_Release(packer);
+    if (cs_mgr) OH_NativeColorSpaceManager_Destroy(cs_mgr);
+    OH_PixelmapNative_Release(pixelmap);
+    close(fd);
+
+    if (rc != IMAGE_SUCCESS) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "OH_ImagePackerNative_PackToFileFromPixelmap failed (%d)", int(rc));
+        write_err(err_buf, err_cap, msg);
+        return -7;
+    }
+    return 0;
+}
+
+} // extern "C"
+
+namespace {
+
+struct NativeCamReceiverState {
+    std::mutex lifecycle_mtx;
+    std::mutex cb_mtx;
+    std::mutex preview_mtx;
+    std::mutex capture_mtx;
+
+    OH_ImageReceiverNative* receiver = nullptr;
+    std::atomic<bool> active{false};
+    std::atomic<int32_t> rotation_deg{90};
+    std::atomic<int32_t> mirror_h{0};
+    std::atomic<int32_t> film_style{1};
+    std::atomic<uint64_t> frame_seq{0};
+    std::atomic<uint64_t> total_frames{0};
+
+    std::chrono::steady_clock::time_point last_preview_tp{};
+    std::vector<uint8_t> work_rgba;
+    std::vector<uint8_t> latest_rgba;
+    uint32_t latest_w = 0;
+    uint32_t latest_h = 0;
+
+    std::atomic<bool> capture_pending{false};
+    std::atomic<int32_t> capture_state{0}; // 0=idle/pending, 1=ok, -1=err
+    std::string capture_target_path;
+    std::string capture_result_msg;
+};
+
+NativeCamReceiverState& cam_state() {
+    static NativeCamReceiverState st;
+    return st;
+}
+
+void on_cam_image_arrive(OH_ImageReceiverNative* receiver) {
+    auto& st = cam_state();
+    std::unique_lock<std::mutex> cb_lock(st.cb_mtx, std::try_to_lock);
+    if (!cb_lock.owns_lock()) {
+        // Another callback or stop() is running; still drain 1 image if active so queue never stalls
+        if (st.active.load() && receiver) {
+            OH_ImageNative* drop_img = nullptr;
+            if (OH_ImageReceiverNative_ReadNextImage(receiver, &drop_img) == IMAGE_SUCCESS && drop_img) {
+                OH_ImageNative_Release(drop_img);
+            }
+        }
+        return;
+    }
+    if (!st.active.load() || !receiver) {
+        return;
+    }
+
+    OH_ImageNative* img = nullptr;
+    Image_ErrorCode rc = OH_ImageReceiverNative_ReadNextImage(receiver, &img);
+    if (rc != IMAGE_SUCCESS || !img) {
+        return;
+    }
+
+    struct ImgAutoRelease {
+        OH_ImageNative* ptr;
+        ~ImgAutoRelease() {
+            if (ptr) {
+                OH_ImageNative_Release(ptr);
+            }
+        }
+        void release_now() {
+            if (ptr) {
+                OH_ImageNative_Release(ptr);
+                ptr = nullptr;
+            }
+        }
+    } img_guard{img};
+
+    const bool want_capture = st.capture_pending.exchange(false);
+    const auto now = std::chrono::steady_clock::now();
+    if (!want_capture && st.total_frames.load() > 0) {
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_preview_tp).count();
+        if (elapsed_ms < 36) {
+            // Throttle to ~25 FPS while immediately returning SurfaceBuffer to CameraDaemon
+            return;
+        }
+    }
+
+    Image_Size sz{0, 0};
+    if (OH_ImageNative_GetImageSize(img, &sz) != IMAGE_SUCCESS || sz.width == 0 || sz.height == 0) {
+        if (want_capture) {
+            std::lock_guard<std::mutex> lk(st.capture_mtx);
+            st.capture_result_msg = "相机帧尺寸无效";
+            st.capture_state.store(-1);
+        }
+        return;
+    }
+
+    size_t type_count = 0;
+    rc = OH_ImageNative_GetComponentTypes(img, nullptr, &type_count);
+    if (rc != IMAGE_SUCCESS || type_count == 0) {
+        if (want_capture) {
+            std::lock_guard<std::mutex> lk(st.capture_mtx);
+            st.capture_result_msg = "无法读取相机帧组件类型";
+            st.capture_state.store(-1);
+        }
+        return;
+    }
+
+    std::vector<uint32_t> types(type_count, 0);
+    uint32_t* types_ptr = types.data();
+    rc = OH_ImageNative_GetComponentTypes(img, &types_ptr, &type_count);
+    if (rc != IMAGE_SUCCESS || type_count == 0) {
+        return;
+    }
+    const uint32_t comp = types[0];
+
+    int32_t row_stride = static_cast<int32_t>(sz.width);
+    size_t buf_size = 0;
+    OH_NativeBuffer* native_buf = nullptr;
+    OH_ImageNative_GetRowStride(img, comp, &row_stride);
+    OH_ImageNative_GetBufferSize(img, comp, &buf_size);
+    rc = OH_ImageNative_GetByteBuffer(img, comp, &native_buf);
+    if (rc != IMAGE_SUCCESS || !native_buf || buf_size == 0) {
+        if (want_capture) {
+            std::lock_guard<std::mutex> lk(st.capture_mtx);
+            st.capture_result_msg = "无法获取相机 NativeBuffer";
+            st.capture_state.store(-1);
+        }
+        return;
+    }
+
+    void* vir_addr = nullptr;
+    if (OH_NativeBuffer_Map(native_buf, &vir_addr) != 0 || !vir_addr) {
+        if (want_capture) {
+            std::lock_guard<std::mutex> lk(st.capture_mtx);
+            st.capture_result_msg = "映射相机 DMA 缓冲失败";
+            st.capture_state.store(-1);
+        }
+        return;
+    }
+
+    const uint64_t frame_idx = st.total_frames.fetch_add(1) + 1;
+    if (frame_idx == 1) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "NativeCamReceiver first frame: %{public}ux%{public}u stride=%{public}d buf=%{public}zu comp=%{public}u types=%{public}zu",
+                     sz.width, sz.height, row_stride, buf_size, comp, type_count);
+    }
+
+    const int32_t rot = st.rotation_deg.load();
+    const int32_t mirror = st.mirror_h.load();
+    const int32_t style = st.film_style.load();
+    const uint32_t stride_u = (row_stride >= static_cast<int32_t>(sz.width)) ? static_cast<uint32_t>(row_stride) : sz.width;
+
+    if (want_capture) {
+        const int rnorm = ((rot % 360) + 360) % 360;
+        const uint32_t est_w = (rnorm == 90 || rnorm == 270) ? sz.height : sz.width;
+        const uint32_t est_h = (rnorm == 90 || rnorm == 270) ? sz.width : sz.height;
+        std::vector<uint8_t> cap_rgba(static_cast<size_t>(est_w) * est_h * 4u);
+        uint32_t cw = est_w, ch = est_h;
+        spk_ohos_nv21_film_preview_rgba8(
+            static_cast<const uint8_t*>(vir_addr),
+            static_cast<uint32_t>(buf_size),
+            sz.width,
+            sz.height,
+            stride_u,
+            rot,
+            mirror,
+            0, // clean neutral full-res for 81-nm Vulkan spectral engine
+            1,
+            cap_rgba.data(),
+            &cw,
+            &ch
+        );
+        OH_NativeBuffer_Unmap(native_buf);
+        img_guard.release_now();
+
+        std::string target_path;
+        {
+            std::lock_guard<std::mutex> lk(st.capture_mtx);
+            target_path = st.capture_target_path;
+        }
+        char err_buf[256] = {0};
+        int32_t pack_rc = spk_ohos_pack_rgba8_to_jpeg_path(
+            cap_rgba.data(), cw, ch, target_path.c_str(), 96, 1, err_buf, sizeof(err_buf)
+        );
+        {
+            std::lock_guard<std::mutex> lk(st.capture_mtx);
+            if (pack_rc == 0) {
+                st.capture_result_msg = target_path;
+                st.capture_state.store(1);
+                OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                             "NativeCamReceiver shutter captured %{public}ux%{public}u -> %{public}s",
+                             cw, ch, target_path.c_str());
+            } else {
+                st.capture_result_msg = err_buf[0] ? err_buf : "JPEG 封装失败";
+                st.capture_state.store(-1);
+                OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
+                             "NativeCamReceiver shutter pack failed: %{public}s", st.capture_result_msg.c_str());
+            }
+        }
+        return;
+    }
+
+    // Live viewfinder frame (2x downsample + calibrated real-time film look)
+    const int rnorm = ((rot % 360) + 360) % 360;
+    const uint32_t est_w = (rnorm == 90 || rnorm == 270) ? (sz.height / 2u) : (sz.width / 2u);
+    const uint32_t est_h = (rnorm == 90 || rnorm == 270) ? (sz.width / 2u) : (sz.height / 2u);
+    if (est_w > 0 && est_h > 0) {
+        const size_t needed = static_cast<size_t>(est_w) * est_h * 4u;
+        if (st.work_rgba.size() != needed) {
+            st.work_rgba.resize(needed);
+        }
+        uint32_t pw = est_w, ph = est_h;
+        spk_ohos_nv21_film_preview_rgba8(
+            static_cast<const uint8_t*>(vir_addr),
+            static_cast<uint32_t>(buf_size),
+            sz.width,
+            sz.height,
+            stride_u,
+            rot,
+            mirror,
+            style,
+            2,
+            st.work_rgba.data(),
+            &pw,
+            &ph
+        );
+        OH_NativeBuffer_Unmap(native_buf);
+        img_guard.release_now();
+
+        st.last_preview_tp = now;
+        {
+            std::lock_guard<std::mutex> lk(st.preview_mtx);
+            st.latest_rgba.swap(st.work_rgba);
+            st.latest_w = pw;
+            st.latest_h = ph;
+        }
+        st.frame_seq.fetch_add(1);
+    } else {
+        OH_NativeBuffer_Unmap(native_buf);
+        img_guard.release_now();
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t spk_ohos_cam_start(
+    uint32_t width,
+    uint32_t height,
+    int32_t rotation_deg,
+    int32_t mirror_h,
+    int32_t film_style,
+    char* out_surface_id,
+    uint32_t surface_id_cap
+) {
+    if (!out_surface_id || surface_id_cap < 8 || width == 0 || height == 0) {
+        return -1;
+    }
+    spk_ohos_cam_stop();
+
+    auto& st = cam_state();
+    std::lock_guard<std::mutex> life_lock(st.lifecycle_mtx);
+
+    OH_ImageReceiverOptions* opts = nullptr;
+    Image_ErrorCode rc = OH_ImageReceiverOptions_Create(&opts);
+    if (rc != IMAGE_SUCCESS || !opts) {
+        return -2;
+    }
+    Image_Size sz{width, height};
+    OH_ImageReceiverOptions_SetSize(opts, sz);
+    OH_ImageReceiverOptions_SetCapacity(opts, 8);
+
+    OH_ImageReceiverNative* rec = nullptr;
+    rc = OH_ImageReceiverNative_Create(opts, &rec);
+    OH_ImageReceiverOptions_Release(opts);
+    if (rc != IMAGE_SUCCESS || !rec) {
+        return -3;
+    }
+
+    uint64_t sid = 0;
+    rc = OH_ImageReceiverNative_GetReceivingSurfaceId(rec, &sid);
+    if (rc != IMAGE_SUCCESS || sid == 0) {
+        OH_ImageReceiverNative_Release(rec);
+        return -4;
+    }
+
+    st.receiver = rec;
+    st.rotation_deg.store(rotation_deg);
+    st.mirror_h.store(mirror_h);
+    st.film_style.store(film_style);
+    st.frame_seq.store(0);
+    st.total_frames.store(0);
+    st.capture_pending.store(false);
+    st.capture_state.store(0);
+    st.active.store(true);
+
+    rc = OH_ImageReceiverNative_On(rec, on_cam_image_arrive);
+    if (rc != IMAGE_SUCCESS) {
+        st.active.store(false);
+        st.receiver = nullptr;
+        OH_ImageReceiverNative_Release(rec);
+        return -5;
+    }
+
+    std::snprintf(out_surface_id, surface_id_cap, "%llu", static_cast<unsigned long long>(sid));
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "NativeCamReceiver started: %{public}ux%{public}u sid=%{public}s rot=%{public}d mirror=%{public}d",
+                 width, height, out_surface_id, rotation_deg, mirror_h);
+    return 0;
+}
+
+void spk_ohos_cam_update_config(
+    int32_t rotation_deg,
+    int32_t mirror_h,
+    int32_t film_style
+) {
+    auto& st = cam_state();
+    st.rotation_deg.store(rotation_deg);
+    st.mirror_h.store(mirror_h);
+    st.film_style.store(film_style);
+}
+
+void spk_ohos_cam_request_capture(const char* out_jpeg_path) {
+    if (!out_jpeg_path || !*out_jpeg_path) return;
+    auto& st = cam_state();
+    {
+        std::lock_guard<std::mutex> lk(st.capture_mtx);
+        st.capture_target_path = out_jpeg_path;
+        st.capture_result_msg.clear();
+    }
+    st.capture_state.store(0);
+    st.capture_pending.store(true);
+}
+
+uint64_t spk_ohos_cam_poll_preview(
+    uint64_t last_seq,
+    uint8_t* out_rgba8,
+    uint32_t out_cap,
+    uint32_t* out_w,
+    uint32_t* out_h
+) {
+    auto& st = cam_state();
+    uint64_t seq = st.frame_seq.load();
+    if (seq == 0 || seq == last_seq || !out_rgba8 || out_cap == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(st.preview_mtx);
+    seq = st.frame_seq.load();
+    if (seq == 0 || seq == last_seq || st.latest_rgba.empty() || st.latest_rgba.size() > out_cap) {
+        return 0;
+    }
+    std::memcpy(out_rgba8, st.latest_rgba.data(), st.latest_rgba.size());
+    if (out_w) *out_w = st.latest_w;
+    if (out_h) *out_h = st.latest_h;
+    return seq;
+}
+
+int32_t spk_ohos_cam_poll_capture(char* out_msg, uint32_t msg_cap) {
+    auto& st = cam_state();
+    int32_t s = st.capture_state.load();
+    if (s == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(st.capture_mtx);
+    if (out_msg && msg_cap > 0) {
+        std::snprintf(out_msg, msg_cap, "%s", st.capture_result_msg.c_str());
+    }
+    st.capture_state.store(0);
+    return s;
+}
+
+void spk_ohos_cam_stop(void) {
+    auto& st = cam_state();
+    std::lock_guard<std::mutex> life_lock(st.lifecycle_mtx);
+    st.active.store(false);
+    st.capture_pending.store(false);
+    if (st.receiver) {
+        OH_ImageReceiverNative_Off(st.receiver);
+    }
+    // Wait until any in-flight callback exits
+    {
+        std::lock_guard<std::mutex> cb_lock(st.cb_mtx);
+    }
+    if (st.receiver) {
+        OH_ImageReceiverNative_Release(st.receiver);
+        st.receiver = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st.preview_mtx);
+        st.latest_rgba.clear();
+        st.work_rgba.clear();
+        st.latest_w = 0;
+        st.latest_h = 0;
+    }
+    st.frame_seq.store(0);
 }
 
 int32_t spk_ohos_engine_smoke_test(

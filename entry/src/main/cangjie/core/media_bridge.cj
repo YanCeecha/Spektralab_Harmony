@@ -95,13 +95,13 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
 public class MediaBridge {
     private static var sharedJsRuntime: Option<JSRuntime> = None
 
-    private static func getJsContext(): JSContext {
+    public static func getSharedJsContext(): JSContext {
         match (sharedJsRuntime) {
             case Some(rt) => return rt.mainContext
             case None =>
                 let rt = JSRuntime()
                 let jsCtx = rt.mainContext
-                // System JS modules like @ohos.file.picker call console.info/error inside ArkTS;
+                // System JS modules like @ohos.file.picker / ShareKit / cameraPicker call console.info/error;
                 // provide a lightweight console shim on globalThis for standalone JSRuntime.
                 jsCtx.postJSTask({ =>
                     try {
@@ -284,12 +284,13 @@ public class MediaBridge {
         onResult: (Option<String>, String) -> Unit
     ): Unit {
         try {
-            let jsCtx = getJsContext()
+            let jsCtx = getSharedJsContext()
             jsCtx.postJSTask({ =>
                 try {
-                    var modVal = jsCtx.requireSystemNativeModule("file.picker")
+                    let modVal = jsCtx.requireSystemNativeModule("file.picker")
                     if (modVal.isUndefined() || modVal.isNull()) {
-                        modVal = jsCtx.requireArkModule("@ohos:file.picker")
+                        onResult(None, "系统文件选择器模块不可用")
+                        return
                     }
                     let pickerMod = modVal.asObject()
                     let docPickerCtor = pickerMod.getProperty("DocumentViewPicker").asClass()
@@ -301,6 +302,7 @@ public class MediaBridge {
                     opts.setProperty("maxSelectNumber", jsCtx.number(Int32(1)).toJSValue())
                     let suffixes = jsCtx.array([
                         jsCtx.string("RAW|.dng,.arw,.nef,.cr2,.cr3,.raf,.orf,.rw2,.pef,.srw,.raw").toJSValue(),
+                        jsCtx.string("Film Canister|.spkfilm").toJSValue(),
                         jsCtx.string("Images|.jpg,.jpeg,.png,.heic,.heif").toJSValue()
                     ])
                     opts.setProperty("fileSuffixFilters", suffixes.toJSValue())
@@ -337,6 +339,78 @@ public class MediaBridge {
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["pickRawFile init JSRuntime failed: ${e.message}"])
             onResult(None, "无法拉起系统文件选择器: ${e.message}")
+        }
+    }
+
+    // Launch HarmonyOS XMAGE native system camera picker (@ohos.multimedia.cameraPicker) with zero permissions
+    // and route the full-resolution captured photo straight into our 81-nm Vulkan spectral darkroom!
+    public static func captureWithXmageCamera(
+        ctx: UIAbilityContext,
+        onResult: (Option<String>, String) -> Unit
+    ): Unit {
+        try {
+            let captureDir = "${ctx.filesDir}/camera_shots"
+            try {
+                if (!FileIo.access(captureDir)) {
+                    FileIo.mkdir(captureDir)
+                }
+            } catch (_: Exception) {}
+            let ts = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            let savePath = "${captureDir}/xmage_${ts}.jpg"
+            // Pre-create writable file as required by @ohos.multimedia.cameraPicker.PickerProfile.saveUri
+            let f = FileIo.open(savePath, mode: OpenMode.READ_WRITE | OpenMode.CREATE | OpenMode.TRUNC)
+            FileIo.close(f)
+            let saveUri = getUriFromPath(savePath)
+
+            let jsCtx = getSharedJsContext()
+            jsCtx.postJSTask({ =>
+                try {
+                    let modVal = jsCtx.requireSystemNativeModule("multimedia.cameraPicker")
+                    if (modVal.isUndefined() || modVal.isNull()) {
+                        onResult(None, "系统 XMAGE 相机模块不可用")
+                        return
+                    }
+                    let pickerMod = modVal.asObject()
+                    let baseCtx: Context = ctx
+                    let jsCtxObj = baseCtx.toJSValue(jsCtx)
+
+                    let mediaTypes = jsCtx.array([jsCtx.string("photo").toJSValue()])
+                    let profile = jsCtx.object()
+                    // CameraPosition.CAMERA_POSITION_BACK = 1
+                    profile.setProperty("cameraPosition", jsCtx.number(Int32(1)).toJSValue())
+                    profile.setProperty("saveUri", jsCtx.string(saveUri).toJSValue())
+
+                    let promiseVal = pickerMod.callMethod("pick", [jsCtxObj, mediaTypes.toJSValue(), profile.toJSValue()])
+                    let promise = promiseVal.asPromise()
+                    let onOk = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                        if (info.count > 0 && !info[0].isNull() && !info[0].isUndefined()) {
+                            let resObj = info[0].asObject()
+                            let resCode = resObj.getProperty("resultCode")
+                            let uriVal = resObj.getProperty("resultUri")
+                            let uriStr = if (uriVal.isUndefined() || uriVal.isNull()) { "" } else { uriVal.toString() }
+                            Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["cameraPicker result code=${resCode.toString()} uri=${uriStr}"])
+                            if (!uriStr.isEmpty()) {
+                                onResult(Some(uriStr), "")
+                                return jsCtx.undefined().toJSValue()
+                            }
+                        }
+                        onResult(None, "已取消拍摄")
+                        return jsCtx.undefined().toJSValue()
+                    })
+                    let onErr = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                        let msg = if (info.count > 0) { info[0].toString() } else { "拍摄失败" }
+                        onResult(None, "XMAGE 相机调用失败: ${msg}")
+                        return jsCtx.undefined().toJSValue()
+                    })
+                    promise.then(onOk, onRejected: Some(onErr))
+                } catch (e: Exception) {
+                    Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["cameraPicker JS interop failed: ${e.message}"])
+                    onResult(None, "无法拉起 XMAGE 相机: ${e.message}")
+                }
+            })
+        } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["captureWithXmageCamera failed: ${e.message}"])
+            onResult(None, "XMAGE 相机初始化失败: ${e.message}")
         }
     }
 

@@ -194,6 +194,57 @@ foreign {
         errBuf: CPointer<UInt8>,
         errCap: UInt32
     ): Int32
+    func spk_ohos_nv21_film_preview_rgba8(
+        nv21: CPointer<UInt8>,
+        nv21Len: UInt32,
+        srcW: UInt32,
+        srcH: UInt32,
+        rowStride: UInt32,
+        rotationDeg: Int32,
+        mirrorH: Int32,
+        filmStyle: Int32,
+        step: UInt32,
+        outRgba8: CPointer<UInt8>,
+        outW: CPointer<UInt32>,
+        outH: CPointer<UInt32>
+    ): Unit
+    func spk_ohos_pack_rgba8_to_jpeg_path(
+        rgba8: CPointer<UInt8>,
+        width: UInt32,
+        height: UInt32,
+        outPath: CString,
+        quality: UInt8,
+        isDisplayP3: Int32,
+        errBuf: CPointer<UInt8>,
+        errCap: UInt32
+    ): Int32
+    func spk_ohos_cam_start(
+        width: UInt32,
+        height: UInt32,
+        rotationDeg: Int32,
+        mirrorH: Int32,
+        filmStyle: Int32,
+        outSurfaceId: CPointer<UInt8>,
+        surfaceIdCap: UInt32
+    ): Int32
+    func spk_ohos_cam_update_config(
+        rotationDeg: Int32,
+        mirrorH: Int32,
+        filmStyle: Int32
+    ): Unit
+    func spk_ohos_cam_request_capture(outJpegPath: CString): Unit
+    func spk_ohos_cam_poll_preview(
+        lastSeq: UInt64,
+        outRgba8: CPointer<UInt8>,
+        outCap: UInt32,
+        outW: CPointer<UInt32>,
+        outH: CPointer<UInt32>
+    ): UInt64
+    func spk_ohos_cam_poll_capture(
+        outMsg: CPointer<UInt8>,
+        msgCap: UInt32
+    ): Int32
+    func spk_ohos_cam_stop(): Unit
     func spk_ohos_engine_smoke_test(
         resourcesDir: CString,
         outJson: CPointer<UInt8>,
@@ -385,6 +436,186 @@ public func probeVulkanDevice(): VulkanDiagnostics {
         info.deviceLocalMemoryMb,
         err
     )
+}
+
+public func convertNv21FilmPreview(
+    nv21: Array<UInt8>,
+    srcW: UInt32,
+    srcH: UInt32,
+    rowStride: UInt32,
+    rotationDeg: Int32,
+    mirrorH: Bool,
+    filmStyle: Int32,
+    step: UInt32
+): (Array<UInt8>, UInt32, UInt32) {
+    let s: UInt32 = if (step >= 2) { 2 } else { 1 }
+    let rot = ((rotationDeg % 360) + 360) % 360
+    let estW = if (rot == 90 || rot == 270) { srcH / s } else { srcW / s }
+    let estH = if (rot == 90 || rot == 270) { srcW / s } else { srcH / s }
+    if (estW == 0 || estH == 0 || nv21.size == 0) {
+        return (Array<UInt8>(), 0, 0)
+    }
+    let outRgba = Array<UInt8>(Int64(estW) * Int64(estH) * 4, repeat: 0)
+    var outW: UInt32 = estW
+    var outH: UInt32 = estH
+    unsafe {
+        let srcHandle = acquireArrayRawData(nv21)
+        let dstHandle = acquireArrayRawData(outRgba)
+        try {
+            spk_ohos_nv21_film_preview_rgba8(
+                srcHandle.pointer,
+                UInt32(nv21.size),
+                srcW,
+                srcH,
+                rowStride,
+                rotationDeg,
+                if (mirrorH) { 1 } else { 0 },
+                filmStyle,
+                s,
+                dstHandle.pointer,
+                inout outW,
+                inout outH
+            )
+        } finally {
+            releaseArrayRawData(dstHandle)
+            releaseArrayRawData(srcHandle)
+        }
+    }
+    return (outRgba, outW, outH)
+}
+
+public func packRgba8ToJpegPath(
+    rgba8: Array<UInt8>,
+    width: UInt32,
+    height: UInt32,
+    outPath: String,
+    quality: UInt8,
+    isDisplayP3: Bool
+): (Bool, String) {
+    if (rgba8.size == 0 || width == 0 || height == 0 || outPath.isEmpty()) {
+        return (false, "invalid rgba8 buffer")
+    }
+    let errBuf = Array<UInt8>(256, repeat: 0)
+    let rc: Int32 = unsafe {
+        let cPath = LibC.mallocCString(outPath)
+        let srcHandle = acquireArrayRawData(rgba8)
+        let errHandle = acquireArrayRawData(errBuf)
+        try {
+            spk_ohos_pack_rgba8_to_jpeg_path(
+                srcHandle.pointer,
+                width,
+                height,
+                cPath,
+                quality,
+                if (isDisplayP3) { 1 } else { 0 },
+                errHandle.pointer,
+                UInt32(errBuf.size)
+            )
+        } finally {
+            releaseArrayRawData(errHandle)
+            releaseArrayRawData(srcHandle)
+            LibC.free(cPath)
+        }
+    }
+    if (rc != 0) {
+        return (false, cBufToString(errBuf))
+    }
+    return (true, "OK")
+}
+
+public func camReceiverStart(
+    width: UInt32,
+    height: UInt32,
+    rotationDeg: Int32,
+    mirrorH: Bool,
+    filmStyle: Int32
+): (Bool, String) {
+    let sidBuf = Array<UInt8>(64, repeat: 0)
+    let rc: Int32 = unsafe {
+        let handle = acquireArrayRawData(sidBuf)
+        try {
+            spk_ohos_cam_start(
+                width,
+                height,
+                rotationDeg,
+                if (mirrorH) { 1 } else { 0 },
+                filmStyle,
+                handle.pointer,
+                UInt32(sidBuf.size)
+            )
+        } finally {
+            releaseArrayRawData(handle)
+        }
+    }
+    if (rc != 0) {
+        return (false, "native cam start error ${rc}")
+    }
+    return (true, cBufToString(sidBuf))
+}
+
+public func camReceiverUpdateConfig(rotationDeg: Int32, mirrorH: Bool, filmStyle: Int32): Unit {
+    unsafe {
+        spk_ohos_cam_update_config(rotationDeg, if (mirrorH) { 1 } else { 0 }, filmStyle)
+    }
+}
+
+public func camReceiverRequestCapture(outJpegPath: String): Unit {
+    unsafe {
+        let cPath = LibC.mallocCString(outJpegPath)
+        try {
+            spk_ohos_cam_request_capture(cPath)
+        } finally {
+            LibC.free(cPath)
+        }
+    }
+}
+
+public func camReceiverPollPreview(
+    lastSeq: UInt64,
+    dstRgba: Array<UInt8>
+): (UInt64, UInt32, UInt32) {
+    if (dstRgba.size == 0) {
+        return (0, 0, 0)
+    }
+    var outW: UInt32 = 0
+    var outH: UInt32 = 0
+    let seq: UInt64 = unsafe {
+        let handle = acquireArrayRawData(dstRgba)
+        try {
+            spk_ohos_cam_poll_preview(
+                lastSeq,
+                handle.pointer,
+                UInt32(dstRgba.size),
+                inout outW,
+                inout outH
+            )
+        } finally {
+            releaseArrayRawData(handle)
+        }
+    }
+    return (seq, outW, outH)
+}
+
+public func camReceiverPollCapture(): (Int32, String) {
+    let msgBuf = Array<UInt8>(512, repeat: 0)
+    let st: Int32 = unsafe {
+        let handle = acquireArrayRawData(msgBuf)
+        try {
+            spk_ohos_cam_poll_capture(handle.pointer, UInt32(msgBuf.size))
+        } finally {
+            releaseArrayRawData(handle)
+        }
+    }
+    if (st == 0) {
+        return (0, "")
+    }
+    return (st, cBufToString(msgBuf))
+}
+
+public func camReceiverStop(): Unit {
+    unsafe {
+        spk_ohos_cam_stop()
+    }
 }
 
 public func runEngineSmokeTest(resourcesDir: String): String {

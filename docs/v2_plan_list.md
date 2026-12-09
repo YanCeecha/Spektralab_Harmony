@@ -106,8 +106,8 @@
 > **架构原则**：优先使用仓颉 SDK 26.0 原生支持的鸿蒙能力（`ohos.data.distributed_kv_store`、`ohos.multimedia.camera`、`ohos.sensor`）；涉及仅在 HMS Kit 中导出的系统能力（`ShareKit`、`LiveViewKit`、`CoreVisionKit`、`IntentsKit`、`Penkit`），通过极薄的系统能力适配层按需桥接，核心暗房 UI、并发调度与物理引擎依然保持纯仓颉 + C FFI 架构。
 
 ### 5.1 「碰一碰」递胶卷——物理配方瞬传（`ShareKit` Knock-to-Share） `[P0 · 鸿蒙独创]`
-- [ ] **华为手机顶部轻碰传配方**：接入鸿蒙 `ShareKit` 碰一碰能力；两台华为手机轻碰瞬间，将当前成片缩略图 + 完整 `FilmParams` 物理配方以“实体胶卷卡片”形式传给好友。
-- [ ] **一键装卷即用**：接收端自动拉起 SpektraLab 并提示「装入好友分享的 Kodak Portra 400 配方」，支持一键应用到自己的照片或存入个人配方库，把冷冰冰的参数文本变成摄影师之间“递一卷胶片”的真实社交仪式感。
+- [x] **华为手机顶部轻碰传配方**：在 100% 纯仓颉工程中通过 `ohos.ark_interop` 桥接 HMS `ShareKit`（`collaboration.harmonyShare` + `collaboration.systemShare`），冷启动自动挂载 `harmonyShare.on('knockShare')` 监听，并支持一键拉起华为原生系统分享面板递出附带当前 Display P3 成片缩略图与完整 `FilmParams` 物理配方的 `.spkfilm` 实体胶卷卡片（已在 nova 14 Pro 真机验证系统分享面板与「可碰一碰分享至 HarmonyOS 5 及以上版本手机」完整呈现）。
+- [x] **一键装卷即用**：支持通过系统打开入口（`module.json5` 注册 `general.plain-text`）或文件选择器导入 `.spkfilm` 胶卷罐，自动解析并装入好友配方、触发 81 波长 Vulkan 重显并自动同步保存至本地与分布式配方库（已在 nova 14 Pro 真机验证 `tokyo_neon.spkfilm` 一键装卷并入库 `好友 · 东京霓虹 Velvia 50`）。
 
 ### 5.2 跨端分布式暗房接续 & 无服务器配方云同步（Continuation + `distributed_kv_store`） `[P0 · 鸿蒙独创]`
 - [ ] **手机拍、平板/PC 接续精修（Ability Continuation）**：在手机上导入照片选好胶片后，靠近 MatePad 或 HarmonyOS PC 时通过系统 Dock 栏一键流转接续——自动迁移当前源图、全部 81 波长暗房参数与 Undo/Redo 历史栈到大屏继续精修放大机滤色头与颗粒细节。
@@ -123,8 +123,10 @@
 - [ ] **后台批量冲印实况胶囊**：当用户批量全分辨率冲印一整卷（如 12 / 24 / 36 张）照片或处理高像素 RAW 时，切回桌面或使用其他 App，顶部实况胶囊与锁屏卡片实时展示 **“暗房显影中 · 14/36 张 · CineStill 800T”** 进度条与预估剩余时间，全部出片后震动通知并一键跳转相册成片。
 
 ### 5.5 纯仓颉原生「双轨物理胶片相机」（`ohos.multimedia.camera` + `ohos.sensor`） `[P1 · 鸿蒙独创]`
-- [ ] **边拍边看真胶片影调**：用仓颉原生 `ohos.multimedia.camera` 构建极简旁轴胶片取景器，取景流实时套用上游 `spk_print_lut_table` 导出的实测 3D LUT（低功耗高帧率预览）；
-- [ ] **按快门即物理显影**：快门直接抓取华为 XMAGE 原生高动态帧 / DNG，后台静默送入 81 波长 Vulkan 光谱引擎按当前装入的胶片卷冲印成片，无需二次“拍照 -> 进相册 -> 再导入”。
+- [x] **边拍边看真胶片影调**：以 100% 纯仓颉 `kit.CameraKit`（`CameraInput` / `PreviewOutput` / `PhotoSession` / AF / AE / 1.0×–2.0× 变焦 / 前后摄切换）搭配零拷贝 OHOS NDK `OH_ImageReceiverNative` DMA 帧管线（RAII 即时归还 `OH_ImageNative`，零 `Bufferqueue` 泄漏与零 GC 抖动）构建全屏 35mm 旁轴胶片取景器，取景流实时模拟 `Portra / Gold / CineStill 800T / Fuji / E-6 Slide / B&W` 胶片影调并叠加实时测光 HUD。
+- [x] **按快门即物理显影（双轨直拍）**：
+  - **轨一（旁轴快门直出）**：按下机械快门即时抓取全分辨率 `960×1280` 中性 Display P3 帧并自动送入 81 波长 Vulkan 光谱暗房按当前胶片卷显影成片（已在 nova 14 Pro 真机验证端到端 `CineStill 800T` 直拍直出）；
+  - **轨二（XMAGE 原画直拍）**：内嵌免权限华为原生 `@ohos.multimedia.cameraPicker` 安全相机通道（支持 `W/1x/2x/3x/5x` 光学焦段），快门原画直入物理暗房。
 - [x] **传感器物理测光表与环境智能荐卷（纯仓颉 `ohos.sensor`）**：实时读取华为手机多光谱环境光传感器（Lux 照度 + Kelvin 色温），按 ISO 2720 换算机械胶片机推荐快门/光圈组合并按环境光照/色温一键推荐最佳胶片卷。
 
 ### 5.6 小艺意图框架 & 桌面胶卷盒万能卡片（`IntentsKit` + FormKit） `[P1 · 鸿蒙独创]`
@@ -140,7 +142,7 @@
 | **2.0-M1** | **沉浸式与真图闭环** | **已完成 & 真机验收** | 全屏沉浸式状态栏/避让区、纯净赏片模式、双指缩放平移手势、分屏卷帘对比、华为安全图库选图+EXIF解析+图库分享入口+相册顶置全分辨率导出（3072×4096）、1120px 10× 提速与 `spk_cancel` 瞬时打断、滑动胶囊 + `Swiper` 子菜单 | 实拍 12.6MP 照片导入与导出全链路通过，状态栏无白边，交互渲染 402–624ms，成片 4.74 MB 置顶华为图库 |
 | **2.0-M2** | **实用暗房工作流** | **核心已完成**（余缩略图预览条 & 实况窗批量导出） | 构图裁剪与拉直（含 XPAN 宽幅）、30 步 Undo/Redo 与 `Preferences` 持久化、6 套大师配方 + 自定义配方、RGB 三通道直方图、线性马达触感、一卷多图工作台（9 张入卷/整卷同步配方） | 裁剪+套用配方+撤销重做+整卷同步真机稳定运行，零崩溃与 OOM |
 | **2.0-M3** | **真实 RAW、广色域与 AI 局部物理加减光** | **核心已真机验收**（nova 14 Pro 已通过 LibRaw 0.22.2 16-bit 线性 DNG 解码 + `DocumentViewPicker` + 端到端 Display P3 渲染/切换 + RFC-023 `Scene Latitude` 验收；余局部物理加减光） | 交叉编译 LibRaw 0.22.2（支持华为专业模式 DNG 及主流相机 RAW）、Display P3 端到端色彩管理、`Scene Latitude` 宽容度映射、**端侧 AI 语义分割 × 物理局部加减光** | 已于 nova 14 Pro 真机验收 16-bit Bayer DNG 导入、`ProPhoto RGB (线性 16-bit) → Display P3 (广色域 ICC)` 渲染、Bradford 分屏对比及 `P3 ↔ sRGB` 实时切换 |
-| **2.0-M4** | **鸿蒙全场景生态独创体验** | **部分已完成**（已落地 `distributed_kv_store` 配方同步 & `ohos.sensor` 物理测光表） | **「碰一碰」传胶卷配方（`ShareKit`）**、**跨端分布式接续（手机->平板/PC）与 `distributed_kv_store` 配方同步**、**纯仓颉原生双轨胶片相机（`CameraKit` + `sensor`）**、小艺意图（`IntentsKit`）与桌面胶卷盒卡片 | 两台华为设备轻碰互传胶片配方秒装卷；手机选图一键接续到平板大屏精修；胶片相机直拍直出 |
+| **2.0-M4** | **鸿蒙全场景生态独创体验** | **核心已真机验收**（nova 14 Pro 已验收 `ShareKit` 碰一碰递胶卷 + `.spkfilm` 自动装卷 + 纯仓颉双轨旁轴胶片相机/XMAGE 直拍直出 + `distributed_kv_store` 跨端配方 + `ohos.sensor` 物理测光表；余跨端流转接续实测、小艺意图与桌面卡片） | **「碰一碰」传胶卷配方（`ShareKit`）**、**跨端分布式接续（手机->平板/PC）与 `distributed_kv_store` 配方同步**、**纯仓颉原生双轨胶片相机（`CameraKit` + NDK 零拷贝接收器 + `cameraPicker` + `sensor`）**、小艺意图（`IntentsKit`）与桌面胶卷盒卡片 | 已于 nova 14 Pro 真机验收 ShareKit 递胶卷卡片与 `.spkfilm` 装卷、旁轴相机实时 `CineStill 800T` 取景与快门直出 81 波长 Vulkan 暗房、XMAGE 免权限直拍通道 |
 | **2.0-M5** | **完整光学暗房与大师外设** | **核心光学已完成**（余 130 份全目录检索、M-Pencil & 16-bit 归档） | 真实 135/120 胶片齿孔片边（`HarmonyOS_Sans.ttf`）与自动 EXIF 石英日期后背、黑白物理 Wratten 滤镜 & 黑柔扩散滤镜、暗房漏光、130 份全量胶片搜索与收藏、**MatePad M-Pencil 压感物理遮光笔（`Penkit`）**、16-bit 归档导出 | 已实机导出带 `'26 12 06` EXIF 红层日期印记的真图并渲染 135 齿孔片基；后续补齐手写笔压感与 16-bit 归档 |
 
 ---

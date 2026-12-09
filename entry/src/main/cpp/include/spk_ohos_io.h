@@ -175,6 +175,71 @@ int32_t spk_ohos_pack_rgba16_to_path(
     uint32_t err_cap
 );
 
+/* Convert NV21/YUV420SP camera preview buffer with sensor rotation & mirror into
+ * RGBA8888 applying a real-time film look (style: 0=neutral, 1=Portra, 2=Gold,
+ * 3=800T tungsten, 4=Fuji, 5=E-6 slide, 6=B&W). Optional downsample step (1 or 2). */
+void spk_ohos_nv21_film_preview_rgba8(
+    const uint8_t* nv21,
+    uint32_t nv21_len,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t row_stride,
+    int32_t rotation_deg,
+    int32_t mirror_h,
+    int32_t film_style,
+    uint32_t step,
+    uint8_t* out_rgba8,
+    uint32_t* out_w,
+    uint32_t* out_h
+);
+
+/* Pack an RGBA8888 buffer (e.g. ShareKit thumbnail or camera frame) directly to a sandbox JPEG path. */
+int32_t spk_ohos_pack_rgba8_to_jpeg_path(
+    const uint8_t* rgba8,
+    uint32_t width,
+    uint32_t height,
+    const char* out_path,
+    uint8_t quality,
+    int32_t is_display_p3,
+    char* err_buf,
+    uint32_t err_cap
+);
+
+/* Zero-copy OHOS NDK ImageReceiver camera pipeline for the Pure-Cangjie Rangefinder Film Camera.
+ * Guarantees immediate OH_ImageNative_Release on every frame (zero SurfaceBuffer leaks, zero GC churn). */
+int32_t spk_ohos_cam_start(
+    uint32_t width,
+    uint32_t height,
+    int32_t rotation_deg,
+    int32_t mirror_h,
+    int32_t film_style,
+    char* out_surface_id,
+    uint32_t surface_id_cap
+);
+
+void spk_ohos_cam_update_config(
+    int32_t rotation_deg,
+    int32_t mirror_h,
+    int32_t film_style
+);
+
+void spk_ohos_cam_request_capture(const char* out_jpeg_path);
+
+/* Poll latest preview RGBA8888 frame if frame sequence > last_seq.
+ * Returns new frame sequence (>0) when copied, or 0 if no new frame is ready yet. */
+uint64_t spk_ohos_cam_poll_preview(
+    uint64_t last_seq,
+    uint8_t* out_rgba8,
+    uint32_t out_cap,
+    uint32_t* out_w,
+    uint32_t* out_h
+);
+
+/* Poll shutter capture state: 0=idle/pending, 1=done (path written to out_msg), -1=failed (error in out_msg). */
+int32_t spk_ohos_cam_poll_capture(char* out_msg, uint32_t msg_cap);
+
+void spk_ohos_cam_stop(void);
+
 /* Run end-to-end self-test of upstream SpektraLab engine on this device's Vulkan GPU.
  * Writes human-readable JSON report into out_json. Returns 0 on pass, <0 on failure. */
 int32_t spk_ohos_engine_smoke_test(

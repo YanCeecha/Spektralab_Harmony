@@ -4,8 +4,9 @@ HarmonyOS NEXT 原生胶片与暗房印相模拟应用，使用 **仓颉（Cangj
 
 > **真机实测基线（Huawei nova 14 Pro · `Maleoon 920C` · Vulkan 1.3.309 · HarmonyOS NEXT API 26）**
 > - 交互预览延迟（12.6MP 实拍照片）：**402–624 ms**（相比初版 6432 ms 提速 **10×**）
-> - 全分辨率相册导出实测：**3072 × 4096（4.74 MB）**，直接写入华为图库最新顶部并保留 EXIF 暗房签名
-> - 引擎自检（81 波长 Vulkan Smoke Test）：`{"ok":true, "gpu":"Maleoon 920C", "maxStorageMB":1024, "elapsedMs":134.59}`
+> - 全分辨率相册导出实测：**3072 × 4096（4.74 MB）**，写入 Display P3 / sRGB ICC 并直接置顶华为图库
+> - 16-bit 相机 RAW/DNG 解码：交叉编译 **LibRaw 0.22.2**，支持 ProPhoto RGB 线性 16-bit 解码、Bradford 色域分屏对比与全量 EXIF/日期后背自动读取
+> - 引擎自检（81 波长 Vulkan Smoke Test）：`{"ok":true, "gpu":"Maleoon 920C", "maxStorageMB":1024, "outputColorSpace":"Display P3", "rawDecoder":"LibRaw 0.22.2 (16-bit Linear ProPhoto)"}`
 
 ---
 
@@ -21,13 +22,11 @@ HarmonyOS NEXT 原生胶片与暗房印相模拟应用，使用 **仓颉（Cangj
   - 完整兼容 **E-6 反转片直扫保护**（自动禁用扫描仪黑白场校正）、**Overscan 齿孔片基边界保护**（自动禁用 `striped` 分条带并按原图坐标系自动匹配 135/120 片门比例）。
 
 ### 2. 深度融入鸿蒙生态与原生创新（100% 纯仓颉）
-- **沉浸式广色域窗口**：`setWindowLayoutFullScreen(true)` 全屏无白边沉浸暗房 + 精确 `AvoidArea` 状态栏/手势条避让 + 自动探测并启用 **Display P3 广色域窗口**（顶栏点亮 `P3` 标识）。
-- **真实相册全闭环**：
-  - 显式拉起华为系统图库安全选图（`com.huawei.hmos.photos` / `com.huawei.hmos.photos.MainAbility`），支持单选导入与最多 9 张批量入卷；
-  - 在 `module.json5` 注册 `viewData` / `editData`，支持从系统图库直接「分享 / 用其他应用打开」进入暗房；
-  - 原生 C++ `libspk_ohos_io.so` 自动提取照片真实 EXIF（机型/焦距/光圈/快门/ISO/拍摄日期），通过 `showAssetsCreationDialog` + POSIX 64KB 分块 `spk_ohos_copy_fd_to_fd` + `fsync` 稳定落盘系统相册，写入标准 ASCII `Software` 胶片签名且不篡改拍摄时间轴（成片直接置顶相册）。
+- **沉浸式广色域窗口与端到端 Display P3 色彩管理**：`setWindowLayoutFullScreen(true)` 全屏沉浸暗房 + 精确 `AvoidArea` 避让 + 端到端 Display P3 广色域链路（输入 ICC 自动识别 → 81 波长引擎 → `PixelMap.setColorSpace` → 导出 ICC 写入），支持顶栏实时 `P3 ↔ sRGB` 切换。
+- **16-bit 线性相机 RAW / DNG 解码**：静态交叉编译官方 `LibRaw 0.22.2` 至 OHOS `arm64-v8a`，支持 DNG/ARW/NEF/CR2/CR3/RAF 16-bit 线性 ProPhoto RGB 解码与 `@ohos.file.picker.DocumentViewPicker` 选图。
+- **「碰一碰」递胶卷与系统卡片分享（ShareKit）**：挂载 `harmonyShare.on('knockShare')` 与 `systemShare.ShareController`，一键递出带 Display P3 成片缩略图与完整物理配方的 `.spkfilm` 胶卷卡片，接收端一键自动装卷并入库。
+- **纯仓颉原生「双轨物理胶片相机」**：`kit.CameraKit` + 零拷贝 NDK `OH_ImageReceiverNative` 实时胶片取景器（叠加 `ohos.sensor` Lux/EV 测光表，机械快门直出 81 波长 Vulkan 物理暗房），并行集成华为免权限 `@ohos.multimedia.cameraPicker` XMAGE 原画直拍通道。
 - **无服务器跨端分布式配方同步**：基于纯仓颉 `ohos.data.distributed_kv_store`（`spektralab_recipes_kv`, `autoSync: true`），同一华为账号下手机/平板/PC 自动同步自定义胶片配方库。
-- **硬件物理测光表与智能荐卷**：基于纯仓颉 `ohos.sensor`（`SensorId.AmbientLight`）实时读取环境光照度（Lux），按 ISO 2720 计算推荐快门/光圈并智能推荐对应胶片卷。
 - **机械线性马达触感**：原生桥接 `libohvibrator.z.so`（`OH_Vibrator_PlayVibration`），在切卷、分屏过中线、滑块落点与导出完成时提供克制微震动。
 
 ### 3. 沉浸式暗房 UI 与完整光学工具箱
@@ -54,7 +53,9 @@ Spektralab_Harmony/
 │   │   │   ├── render_scheduler.cj       # spawn + Mutex + Latest-Wins + spk_cancel 并发调度器
 │   │   │   ├── film_params.cj            # 55 项上游 Wire JSON 参数模型、片门比例与配方序列化
 │   │   │   ├── stock_catalog.cj          # 彩负 / 电影卷 / 反转片 / 黑白胶片与相纸目录
-│   │   │   ├── media_bridge.cj           # 华为安全图库选图与免权限相册保存桥接
+│   │   │   ├── media_bridge.cj           # 华为安全图库/DocumentViewPicker/XMAGE 相机与免权限保存桥接
+│   │   │   ├── film_share_bridge.cj      # ShareKit 碰一碰递胶卷、系统卡片分享与 .spkfilm 罐序列化
+│   │   │   ├── film_camera.cj            # 纯仓颉 kit.CameraKit + NDK 零拷贝实时旁轴胶片相机
 │   │   │   ├── darkroom_store.cj         # Preferences 持久化、30 步撤销栈、内置大师配方
 │   │   │   ├── distributed_recipe_sync.cj# 鸿蒙 DistributedKVStore 跨端配方同步
 │   │   │   ├── light_meter.cj            # 鸿蒙环境光传感器物理测光表与荐卷

@@ -15,6 +15,10 @@
     {
       "name": "distributed_datasync_reason",
       "value": "用于在您的华为手机、平板与电脑之间自动同步自定义胶片暗房配方"
+    },
+    {
+      "name": "camera_reason",
+      "value": "用于纯仓颉旁轴物理胶片相机实时取景与直拍直出显影"
     }
   ]
 }
