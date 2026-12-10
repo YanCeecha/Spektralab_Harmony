@@ -335,9 +335,10 @@ void spk_ohos_apply_local_exposure_f32(
     uint32_t brush_count
 );
 
-/* V3.0 Clean-Room LumenOptics Engine Bridge (zero upstream SpektraLab dependency) */
+/* V3.5 Clean-Room LumenOptics Engine Bridge (Vulkan 1.3 Compute + 36 Profiles) */
 void spk_ohos_lumen_version(char* out_buf, uint32_t out_cap);
 int32_t spk_ohos_lumen_list_presets(char* out_tsv, uint32_t out_cap);
+int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap);
 
 int32_t spk_ohos_lumen_render_rgba8_hist(
     const float* src_rgb_f32,
@@ -360,12 +361,17 @@ int32_t spk_ohos_lumen_render_rgba8_hist(
     float m_filter_shift,
     float print_exposure,
     const char* camera_filter,
+    int32_t overscan_active,
+    const char* overscan_format,
+    int32_t date_imprint_active,
+    const char* date_imprint_text,
     uint8_t* out_rgba8,
     uint32_t* out_luma64,
     uint32_t* out_r64,
     uint32_t* out_g64,
     uint32_t* out_b64,
-    double* out_elapsed_ms
+    double* out_elapsed_ms,
+    int32_t* out_used_gpu
 );
 
 int32_t spk_ohos_lumen_render_thumb_rgba8(
@@ -399,6 +405,10 @@ int32_t spk_ohos_lumen_export_path(
     float m_filter_shift,
     float print_exposure,
     const char* camera_filter,
+    int32_t overscan_active,
+    const char* overscan_format,
+    int32_t date_imprint_active,
+    const char* date_imprint_text,
     const char* out_path,
     const char* mime_type,
     uint8_t quality,

@@ -3377,6 +3377,56 @@ static void computeRgba8Histogram64(
     }
 }
 
+int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
+    if (!out_report || out_cap == 0) return -1;
+    const uint32_t w = 1280u, h = 800u;
+    spk_ohos_decoded_image sample{};
+    if (spk_ohos_generate_sample_f32(w, h, &sample) != 0) {
+        std::snprintf(out_report, out_cap, "LumenOptics 基准测试样本生成失败");
+        return -2;
+    }
+    std::vector<uint8_t> dst(static_cast<size_t>(w) * h * 4u);
+    LumenRenderParams lp{};
+    lp.preset_id = "chromatic_halation";
+    lp.input_color_space = "sRGB";
+    lp.output_color_space = "Display P3";
+    lp.input_is_linear = 0;
+    lp.exposure_ev = 0.0f;
+    lp.gamma = 1.0f;
+    lp.halation_amount = 1.0f;
+    lp.halation_active = 1;
+    lp.diffusion_amount = 0.25f;
+    lp.diffusion_active = 1;
+    lp.grain_amount = 1.0f;
+    lp.grain_active = 1;
+    lp.film_format_mm = 36.0f;
+    lp.print_exposure = 1.0f;
+    lp.camera_filter = "";
+    lp.grain_seed = 2026081u;
+
+    // Warm up Vulkan pipeline + measure GPU Compute
+    lp.force_cpu = 0;
+    double gpuWarm = 0.0, gpuMs = 0.0;
+    lumen_render_f32_to_rgba8(sample.rgb_f32, w, h, &lp, dst.data(), &gpuWarm);
+    lumen_render_f32_to_rgba8(sample.rgb_f32, w, h, &lp, dst.data(), &gpuMs);
+    int32_t gpuUsed = lumen_last_render_used_gpu();
+
+    // Measure 6-core C++20 SIMD CPU fallback
+    lp.force_cpu = 1;
+    double cpuMs = 0.0;
+    lumen_render_f32_to_rgba8(sample.rgb_f32, w, h, &lp, dst.data(), &cpuMs);
+
+    spk_ohos_free_decoded(&sample);
+    double speedup = (gpuMs > 0.1) ? (cpuMs / gpuMs) : 1.0;
+    std::snprintf(
+        out_report, out_cap,
+        "LumenOptics V3.5 洁净室基准 (1280x800 · 36款自研)\nGPU(%s): %.1f ms (%s)\nCPU 6核 SIMD: %.1f ms · GPU 加速 %.1fx",
+        lumen_vulkan_gpu_name(), gpuMs, gpuUsed ? "Vulkan Compute" : "CPU Fallback", cpuMs, speedup
+    );
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "%{public}s", out_report);
+    return 0;
+}
+
 int32_t spk_ohos_lumen_render_rgba8_hist(
     const float* src_rgb_f32,
     uint32_t width,
@@ -3398,12 +3448,17 @@ int32_t spk_ohos_lumen_render_rgba8_hist(
     float m_filter_shift,
     float print_exposure,
     const char* camera_filter,
+    int32_t overscan_active,
+    const char* overscan_format,
+    int32_t date_imprint_active,
+    const char* date_imprint_text,
     uint8_t* out_rgba8,
     uint32_t* out_luma64,
     uint32_t* out_r64,
     uint32_t* out_g64,
     uint32_t* out_b64,
-    double* out_elapsed_ms
+    double* out_elapsed_ms,
+    int32_t* out_used_gpu
 ) {
     LumenRenderParams lp{};
     lp.preset_id = preset_id ? preset_id : "celadon_mist";
@@ -3424,16 +3479,23 @@ int32_t spk_ohos_lumen_render_rgba8_hist(
     lp.print_exposure = print_exposure;
     lp.camera_filter = camera_filter ? camera_filter : "";
     lp.grain_seed = 2026081u;
+    lp.overscan_active = overscan_active;
+    lp.overscan_format = overscan_format ? overscan_format : "135";
+    lp.date_imprint_active = date_imprint_active;
+    lp.date_imprint_text = date_imprint_text ? date_imprint_text : "";
+    lp.force_cpu = 0;
 
     double ms = 0.0;
     int32_t rc = lumen_render_f32_to_rgba8(src_rgb_f32, width, height, &lp, out_rgba8, &ms);
+    int32_t usedGpu = lumen_last_render_used_gpu();
     if (rc == 0) {
         computeRgba8Histogram64(out_rgba8, width, height, out_luma64, out_r64, out_g64, out_b64);
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                     "LumenOptics V3 rendered %{public}s %{public}ux%{public}u in %{public}.2f ms (out=%{public}s)",
-                     lp.preset_id, width, height, ms, lp.output_color_space);
+                     "LumenOptics V3.5 rendered %{public}s %{public}ux%{public}u in %{public}.2f ms (backend=%{public}s, out=%{public}s)",
+                     lp.preset_id, width, height, ms, usedGpu ? "VulkanGPU" : "CPU", lp.output_color_space);
     }
     if (out_elapsed_ms) *out_elapsed_ms = ms;
+    if (out_used_gpu) *out_used_gpu = usedGpu;
     return rc;
 }
 
@@ -3478,6 +3540,7 @@ int32_t spk_ohos_lumen_render_thumb_rgba8(
     lp.print_exposure = 1.0f;
     lp.camera_filter = "";
     lp.grain_seed = 42u;
+    lp.force_cpu = 1;
     return lumen_render_f32_to_rgba8(f32.data(), dst_w, dst_h, &lp, out_rgba8, nullptr);
 }
 
@@ -3502,6 +3565,10 @@ int32_t spk_ohos_lumen_export_path(
     float m_filter_shift,
     float print_exposure,
     const char* camera_filter,
+    int32_t overscan_active,
+    const char* overscan_format,
+    int32_t date_imprint_active,
+    const char* date_imprint_text,
     const char* out_path,
     const char* mime_type,
     uint8_t quality,
@@ -3533,6 +3600,11 @@ int32_t spk_ohos_lumen_export_path(
     lp.print_exposure = print_exposure;
     lp.camera_filter = camera_filter ? camera_filter : "";
     lp.grain_seed = 2026081u;
+    lp.overscan_active = overscan_active;
+    lp.overscan_format = overscan_format ? overscan_format : "135";
+    lp.date_imprint_active = date_imprint_active;
+    lp.date_imprint_text = date_imprint_text ? date_imprint_text : "";
+    lp.force_cpu = 0;
 
     std::vector<uint16_t> rgba16(static_cast<size_t>(width) * height * 4u);
     double ms = 0.0;
@@ -3545,7 +3617,7 @@ int32_t spk_ohos_lumen_export_path(
     if (mime_type && std::strcmp(mime_type, "image/tiff") == 0) {
         return spk_ohos_pack_rgba16_to_tiff_path(
             rgba16.data(), width, height, width, out_path,
-            software_tag ? software_tag : "SpektraLab LumenOptics V3",
+            software_tag ? software_tag : "SpektraLab LumenOptics V3.5",
             lp.output_color_space, err_buf, err_cap
         );
     }

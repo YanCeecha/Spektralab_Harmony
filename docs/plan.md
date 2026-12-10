@@ -84,10 +84,11 @@
   - 已独立新建 [native/lumen_optics/](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/) 自研 C++20 洁净室光学引擎（编译为独立动态库 `liblumen_optics.so`，零上游 `SpektraLab`/`spektrafilm` 代码与曲线依赖），实现 CIE XYZ → ACEScg AP1 光学工作空间、5 参数 Logistic H&D 特性曲线、Beer-Lambert 暗部/高光分色、$O(N)$ 分离式 Fresnel 光晕 / Mie 柔光扩散 / 变形宽银幕横向眩光、密度加权随机银盐微粒与色相守恒高光滚降；
   - 首批交付 **10 款自研/公开数据标定光学预设**（5 款原创旗舰：`东方青瓷·烟雨`、`晨光暖调人像`、`赛博霓虹光晕`、`徕卡极简银盐`、`变形宽银幕电影` + 4 款公开数据标定经典模型 + `红外 720nm 木效应`）；
   - 应用内已上线 **「经典 81-nm (121) | 自研 Lumen V3 · 洁净室 ⚡」** 一键 A/B 切换，完整支持实拍缩略图、机械刻度滚轮、乳剂前 Dodge & Burn 与全分辨率 JPEG/PNG/画廊相框/16-bit TIFF 导出；nova 14 Pro 真机实测 `1280×800` 渲染仅需 **`96.9 – 104.7 ms`**（对比旧引擎 `1200–1628 ms` **提速 12×–15×**，零编译警告）。
-- [ ] **V3.2（全量滤镜生态、Vulkan Compute 加速与离线光学拟合流水线）**：
-  - 上线 `tools/optics_fitter/` 公开技术手册拟合工具链，扩展至 40+ 精品实测/原创滤镜，支持完全自定义光学滤镜组合（镜头滤镜 × 扩散柔光 × 光谱乳剂 × 化学显影 × 颗粒 × 相纸/直扫）。
-- **V3.5（彻底去 Fork 与协议净化）**：
-  - 自研 `LumenOptics` 覆盖 100% 生产暗房能力并完成真机压测后，**彻底移除 `third_party/SpektraLab` 子模块及旧 GPL/CC BY-SA 资产依赖**，实现 100% 自研引擎 + 100% 纯仓颉应用层闭环。
+- [x] **V3.2（全量 36 滤镜生态、Vulkan 1.3 Compute GPU 加速与离线光学拟合流水线 — 已完成真机验收）**：
+  - 上线 [tools/optics_fitter/fit_lumen_catalog.py](file:///D:/projects/Spektralab_Harmony/tools/optics_fitter/fit_lumen_catalog.py) 离线最小二乘 H&D 曲线拟合工具链（最大拟合 RMSE `0.00722`），将自研滤镜库扩充至 **36 款**（6 大类：`自研原创` / `经典彩负` / `电影宽银幕` / `风光反转` / `银盐黑白` / `实验与拍立得`），支持分类筛选与即时搜索；
+  - 新增 100% 洁净室 GLSL 450 → SPIR-V **Vulkan 1.3 Compute 后端**（[lumen_film.comp](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/shaders/lumen_film.comp) + [lumen_vulkan.cpp](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/src/lumen_vulkan.cpp)，运行时直连 `libvulkan.so`，零 `volk` 依赖），nova 14 Pro `Maleoon 920C` 实测 `1280×800` 渲染仅需 **`18.0 ms`（55.5 FPS，对比 6 核 CPU SIMD 提速 6.4×、对比旧上游引擎提速 67×–90×）**！
+- [x] **V3.5（自研引擎默认旗舰化与全链路功能闭环 — 已完成真机验收，暂存本地不推 GitHub）**：
+  - `LumenOptics V3.5` 已成为默认主引擎（`LUMEN GPU ⚡` 实时状态徽标 + Tab 5 一键 GPU/CPU 性能对决），完整内置洁净室 135/120/XPAN/拍立得齿孔片门与 90 年代红橙石英日期后背（同开实测 `19.9 ms`），并保留旧 81-nm 引擎 A/B 切换待最终商业发布时一键物理剥离 `third_party/SpektraLab`（详见 [v3_lumen_report.md](v3_lumen_report.md)）。
 
 ---
 

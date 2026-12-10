@@ -271,12 +271,16 @@ class EntryView {
     @State var filmThumbGen: Int64 = 0
     private var filmThumbs: HashMap<Int32, PixelMap> = HashMap<Int32, PixelMap>()
 
-    // V3.0 Clean-Room Self-Developed LumenOptics Engine Lab state
-    @State var useLumenV3: Bool = false
+    // V3.5 Clean-Room Self-Developed LumenOptics Engine Lab state (Default Flagship Engine!)
+    @State var useLumenV3: Bool = true
     @State var lumenPresetId: String = "celadon_mist"
     @State var lumenPresetName: String = "东方青瓷 · 烟雨"
+    @State var lumenCategory: String = "全部"
+    @State var lumenSearchQuery: String = ""
     @State var lumenPresets: Array<LumenPresetOption> = []
     @State var lumenVersionText: String = ""
+    @State var lumenBenchOutput: String = ""
+    @State var isRunningLumenBench: Bool = false
     @State var lumenThumbGen: Int64 = 0
     private var lumenThumbs: HashMap<String, PixelMap> = HashMap<String, PixelMap>()
     @State var gpuSummary: String = "正在探测 Vulkan GPU..."
@@ -874,8 +878,11 @@ class EntryView {
                     this.imageSizeText = "${res.width}×${res.height}"
                 }
                 this.exifSummaryText = res.exifSummary
+                if (this.useLumenV3) {
+                    this.triggerRender(true)
+                }
                 if (isDemo) {
-                    this.showToast("暗房已就绪 · 内置光谱示例图")
+                    this.showToast(if (this.useLumenV3) { "LumenOptics V3.5 自研 GPU 暗房已就绪" } else { "暗房已就绪 · 内置光谱示例图" })
                 } else if (res.isRaw) {
                     this.showToast("已载入 16-bit 线性 RAW (${res.originalWidth}×${res.originalHeight} · ${res.inputColorSpace})")
                 } else if (res.inputColorSpace == "Display P3") {
@@ -1028,7 +1035,8 @@ class EntryView {
                     this.isRendering = false
                     this.errorMessage = err
                 }
-            }
+            },
+            skipInitialRender: this.useLumenV3
         )
     }
 
@@ -1047,7 +1055,8 @@ class EntryView {
                     this.isRendering = false
                     this.errorMessage = err
                 }
-            }
+            },
+            skipInitialRender: this.useLumenV3
         )
     }
 
@@ -1453,7 +1462,9 @@ class EntryView {
         this.lastRenderedW = upd.frame.width
         this.lastRenderedH = upd.frame.height
         this.lastRenderedIsP3 = frameIsP3
-        let badge = if (upd.tier == "lumen_v3") {
+        let badge = if (upd.tier == "lumen_gpu") {
+            "LUMEN GPU ⚡"
+        } else if (upd.tier == "lumen_cpu" || upd.tier == "lumen_v3") {
             "LUMEN V3 ⚡"
         } else if (upd.tier == "lut") {
             "LUT ⚡"
@@ -2499,7 +2510,7 @@ class EntryView {
                             .onClick({ _ => this.setOutputColorSpace(!this.outputDisplayP3) })
                     }
                     .alignItems(VerticalAlign.Center)
-                    Text("HarmonyOS 2.1 · 纯仓颉 ⓘ")
+                    Text("HarmonyOS 3.5 · 纯仓颉 ⓘ")
                         .fontSize(9)
                         .fontColor(Color(DarkroomTheme.TEXT_MUTED))
                         .onClick({ _ => this.openAboutModal() })
@@ -3214,23 +3225,80 @@ class EntryView {
             .margin(bottom: 10)
 
             if (this.useLumenV3) {
-                // V3.0 Clean-Room Self-Developed Optical Preset Deck (10 Signature & Public-Data Calibrated Looks)
+                // V3.5 Clean-Room Self-Developed Optical Preset Deck (36 Fitted Profiles + Search & Categories)
                 Row {
-                    Text("LumenOptics 3.0 · 100% 自主洁净室光学引擎 · 零 GPL 依赖")
-                        .fontSize(9)
-                        .fontColor(Color(DarkroomTheme.SUCCESS))
+                    TextInput(placeholder: "搜索 36 款自研光学滤镜 (青瓷 / 赛博 / 反转 / 红外)...", text: this.lumenSearchQuery)
                         .layoutWeight(1)
-                    Text("${this.lumenPresets.size} 款自研")
-                        .fontSize(9)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(Color(DarkroomTheme.ACCENT))
+                        .height(30)
+                        .fontSize(11)
+                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                        .placeholderColor(Color(DarkroomTheme.TEXT_MUTED))
+                        .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                        .borderRadius(10)
+                        .padding(left: 10, right: 8)
+                        .onChange({ val: String => this.lumenSearchQuery = val })
+
+                    if (!this.lumenSearchQuery.isEmpty()) {
+                        Button("清除")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                            .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                            .borderRadius(10)
+                            .height(28)
+                            .padding(left: 8, right: 8)
+                            .margin(left: 6)
+                            .onClick({ _ => this.lumenSearchQuery = "" })
+                    } else {
+                        Text("${LumenCatalog.filterPresets(this.lumenCategory, this.lumenSearchQuery).size}/${this.lumenPresets.size}")
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(Color(DarkroomTheme.SUCCESS))
+                            .margin(left: 8)
+                    }
+                }
+                .width(100.percent)
+                .alignItems(VerticalAlign.Center)
+                .margin(bottom: 7)
+
+                Row {
+                    Scroll {
+                        Row {
+                            ForEach(LumenCatalog.getCategories(), itemGenerator: { cat: String, _: Int64 =>
+                                Button(cat)
+                                    .fontSize(10)
+                                    .fontColor(Color(if (this.lumenCategory == cat) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_SECONDARY }))
+                                    .backgroundColor(Color(if (this.lumenCategory == cat) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_CARD }))
+                                    .borderRadius(12)
+                                    .height(25)
+                                    .padding(left: 9, right: 9)
+                                    .margin(right: 6)
+                                    .onClick({ _ =>
+                                        triggerHapticTick(6)
+                                        this.lumenCategory = cat
+                                    })
+                            }, keyGenerator: { cat: String, _: Int64 => "lcat_${cat}" })
+                        }
+                    }
+                    .scrollable(ScrollDirection.Horizontal)
+                    .scrollBar(BarState.Off)
+                    .layoutWeight(1)
+
+                    Button("重置")
+                        .fontSize(10)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                        .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                        .borderRadius(12)
+                        .height(25)
+                        .padding(left: 8, right: 8)
+                        .margin(left: 6)
+                        .onClick({ _ => this.resetAllAdjustments() })
                 }
                 .width(100.percent)
                 .margin(bottom: 8)
 
                 Scroll {
                     Row {
-                        ForEach(this.lumenPresets, itemGenerator: { preset: LumenPresetOption, _: Int64 =>
+                        ForEach(LumenCatalog.filterPresets(this.lumenCategory, this.lumenSearchQuery), itemGenerator: { preset: LumenPresetOption, _: Int64 =>
                             Column {
                                 // Top 35mm Sprocket Strip
                                 Row {
@@ -5041,13 +5109,36 @@ class EntryView {
                 }
 
                 Row {
-                    Button(if (this.isRunningSmokeTest) { "自检中..." } else { "运行 Vulkan 自检" })
-                        .fontSize(11)
+                    Button(if (this.isRunningLumenBench) { "压测中..." } else { "Lumen V3.5 GPU/CPU 对决" })
+                        .fontSize(10)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.BG_ROOT))
+                        .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                        .borderRadius(10)
+                        .height(28)
+                        .padding(left: 9, right: 9)
+                        .onClick({ _ =>
+                            if (!this.isRunningLumenBench) {
+                                triggerHapticTick(10)
+                                this.isRunningLumenBench = true
+                                this.lumenBenchOutput = "正在 Maleoon 920C Vulkan GPU vs 6核 CPU 上运行 1280×800 洁净室对决..."
+                                this.scheduler.runLumenBenchmarkAsync({ report: String =>
+                                    launch {
+                                        this.isRunningLumenBench = false
+                                        this.lumenBenchOutput = report
+                                    }
+                                })
+                            }
+                        })
+
+                    Button(if (this.isRunningSmokeTest) { "自检中..." } else { "81-nm 自检" })
+                        .fontSize(10)
                         .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
                         .backgroundColor(Color(DarkroomTheme.BG_PANEL))
                         .borderRadius(10)
                         .height(28)
-                        .padding(left: 10, right: 10)
+                        .padding(left: 9, right: 9)
+                        .margin(left: 6)
                         .onClick({ _ =>
                             if (!this.isRunningSmokeTest) {
                                 this.isRunningSmokeTest = true
@@ -5061,18 +5152,26 @@ class EntryView {
                             }
                         })
 
-                    Button("释放 GPU 显存池")
-                        .fontSize(11)
+                    Button("释放显存")
+                        .fontSize(10)
                         .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
                         .backgroundColor(Color(DarkroomTheme.BG_PANEL))
                         .borderRadius(10)
                         .height(28)
-                        .padding(left: 10, right: 10)
-                        .margin(left: 8)
+                        .padding(left: 9, right: 9)
+                        .margin(left: 6)
                         .onClick({ _ =>
                             let freed = this.scheduler.trimGpuMemory()
                             this.showToast("已释放 GPU 缓冲池 ${freed / (1024 * 1024)} MiB")
                         })
+                }
+
+                if (!this.lumenBenchOutput.isEmpty()) {
+                    Text(this.lumenBenchOutput)
+                        .fontSize(10)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Color(DarkroomTheme.SUCCESS))
+                        .margin(top: 8)
                 }
 
                 if (!this.smokeTestOutput.isEmpty()) {
@@ -5757,7 +5856,7 @@ class EntryView {
                                 .fontSize(18)
                                 .fontWeight(FontWeight.Bold)
                                 .fontColor(Color(DarkroomTheme.ACCENT))
-                            Text("v2.1 · 纯仓颉")
+                            Text("v3.5 · 自研 GPU")
                                 .fontSize(9)
                                 .fontWeight(FontWeight.Bold)
                                 .fontColor(Color(DarkroomTheme.BG_ROOT))

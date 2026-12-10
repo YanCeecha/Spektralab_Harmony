@@ -317,6 +317,7 @@ foreign {
     ): Unit
     func spk_ohos_lumen_version(outBuf: CPointer<UInt8>, outCap: UInt32): Unit
     func spk_ohos_lumen_list_presets(outTsv: CPointer<UInt8>, outCap: UInt32): Int32
+    func spk_ohos_lumen_benchmark(outReport: CPointer<UInt8>, outCap: UInt32): Int32
     func spk_ohos_lumen_render_rgba8_hist(
         srcRgbF32: CPointer<Float32>,
         width: UInt32,
@@ -338,12 +339,17 @@ foreign {
         mFilterShift: Float32,
         printExposure: Float32,
         cameraFilter: CString,
+        overscanActive: Int32,
+        overscanFormat: CString,
+        dateImprintActive: Int32,
+        dateImprintText: CString,
         outRgba8: CPointer<UInt8>,
         outLuma64: CPointer<UInt32>,
         outR64: CPointer<UInt32>,
         outG64: CPointer<UInt32>,
         outB64: CPointer<UInt32>,
-        outElapsedMs: CPointer<Float64>
+        outElapsedMs: CPointer<Float64>,
+        outUsedGpu: CPointer<Int32>
     ): Int32
     func spk_ohos_lumen_render_thumb_rgba8(
         srcRgba8: CPointer<UInt8>,
@@ -375,6 +381,10 @@ foreign {
         mFilterShift: Float32,
         printExposure: Float32,
         cameraFilter: CString,
+        overscanActive: Int32,
+        overscanFormat: CString,
+        dateImprintActive: Int32,
+        dateImprintText: CString,
         outPath: CString,
         mimeType: CString,
         quality: UInt8,
@@ -926,7 +936,7 @@ public func getLumenVersion(): String {
 }
 
 public func listLumenPresetsTsv(): String {
-    let buf = Array<UInt8>(4096, repeat: 0)
+    let buf = Array<UInt8>(8192, repeat: 0)
     let count: Int32 = unsafe {
         let hdl = acquireArrayRawData(buf)
         try {
@@ -937,6 +947,19 @@ public func listLumenPresetsTsv(): String {
     }
     if (count <= 0) {
         return ""
+    }
+    return cBufToString(buf)
+}
+
+public func runLumenBenchmark(): String {
+    let buf = Array<UInt8>(1024, repeat: 0)
+    unsafe {
+        let hdl = acquireArrayRawData(buf)
+        try {
+            spk_ohos_lumen_benchmark(hdl.pointer, UInt32(buf.size))
+        } finally {
+            releaseArrayRawData(hdl)
+        }
     }
     return cBufToString(buf)
 }
@@ -1471,7 +1494,7 @@ public class NativeEngineHost {
         return (true, openMsg)
     }
 
-    // V3.0 Clean-Room LumenOptics live renderer (uses cached float32 source directly — zero upstream deps!)
+    // V3.5 Clean-Room LumenOptics live renderer (Vulkan 1.3 Compute GPU + CPU SIMD fallback!)
     public func renderLumenV3(
         presetId: String,
         outputColorSpace: String,
@@ -1488,14 +1511,18 @@ public class NativeEngineHost {
         mFilterShift: Float32,
         printExposure: Float32,
         cameraFilter: String,
+        overscanActive: Bool,
+        overscanFormat: String,
+        dateImprintActive: Bool,
+        dateImprintText: String,
         skyEv: Float32,
         skyHorizon: Float32,
         subjectEv: Float32,
         brushFloats: Array<Float32>,
         brushCount: UInt32
-    ): (Bool, String, Option<RenderedFrame>) {
+    ): (Bool, String, Bool, Option<RenderedFrame>) {
         if (!hasCachedDecoded || cachedDecoded.rgbF32.isNull() || cachedDecoded.width == 0 || cachedDecoded.height == 0) {
-            return (false, "当前无可用底片源", None)
+            return (false, "当前无可用底片源", false, None)
         }
         let w = cachedDecoded.width
         let h = cachedDecoded.height
@@ -1507,6 +1534,7 @@ public class NativeEngineHost {
         let histG = Array<UInt32>(64, repeat: 0)
         let histB = Array<UInt32>(64, repeat: 0)
         var elapsedMs: Float64 = 0.0
+        var usedGpuInt: Int32 = 0
 
         let hasLocalExp = (skyEv < -0.005 || skyEv > 0.005) || (subjectEv < -0.005 || subjectEv > 0.005) || (brushCount > 0)
         var rc: Int32 = -1
@@ -1537,6 +1565,8 @@ public class NativeEngineHost {
                     let cInCs = LibC.mallocCString(inputCs)
                     let cOutCs = LibC.mallocCString(outputColorSpace)
                     let cFilt = LibC.mallocCString(cameraFilter)
+                    let cOverFmt = LibC.mallocCString(overscanFormat)
+                    let cDateTxt = LibC.mallocCString(dateImprintText)
                     let dstHdl = acquireArrayRawData(rgba8)
                     let hlHdl = acquireArrayRawData(histL)
                     let hrHdl = acquireArrayRawData(histR)
@@ -1549,8 +1579,10 @@ public class NativeEngineHost {
                             diffusionAmount, if (diffusionActive) { 1 } else { 0 },
                             grainAmount, if (grainActive) { 1 } else { 0 },
                             filmFormatMm, yFilterShift, mFilterShift, printExposure, cFilt,
+                            if (overscanActive) { 1 } else { 0 }, cOverFmt,
+                            if (dateImprintActive) { 1 } else { 0 }, cDateTxt,
                             dstHdl.pointer, hlHdl.pointer, hrHdl.pointer, hgHdl.pointer, hbHdl.pointer,
-                            inout elapsedMs
+                            inout elapsedMs, inout usedGpuInt
                         )
                     } finally {
                         releaseArrayRawData(hbHdl)
@@ -1558,6 +1590,8 @@ public class NativeEngineHost {
                         releaseArrayRawData(hrHdl)
                         releaseArrayRawData(hlHdl)
                         releaseArrayRawData(dstHdl)
+                        LibC.free(cDateTxt)
+                        LibC.free(cOverFmt)
                         LibC.free(cFilt)
                         LibC.free(cOutCs)
                         LibC.free(cInCs)
@@ -1573,6 +1607,8 @@ public class NativeEngineHost {
                 let cInCs = LibC.mallocCString(inputCs)
                 let cOutCs = LibC.mallocCString(outputColorSpace)
                 let cFilt = LibC.mallocCString(cameraFilter)
+                let cOverFmt = LibC.mallocCString(overscanFormat)
+                let cDateTxt = LibC.mallocCString(dateImprintText)
                 let dstHdl = acquireArrayRawData(rgba8)
                 let hlHdl = acquireArrayRawData(histL)
                 let hrHdl = acquireArrayRawData(histR)
@@ -1585,8 +1621,10 @@ public class NativeEngineHost {
                         diffusionAmount, if (diffusionActive) { 1 } else { 0 },
                         grainAmount, if (grainActive) { 1 } else { 0 },
                         filmFormatMm, yFilterShift, mFilterShift, printExposure, cFilt,
+                        if (overscanActive) { 1 } else { 0 }, cOverFmt,
+                        if (dateImprintActive) { 1 } else { 0 }, cDateTxt,
                         dstHdl.pointer, hlHdl.pointer, hrHdl.pointer, hgHdl.pointer, hbHdl.pointer,
-                        inout elapsedMs
+                        inout elapsedMs, inout usedGpuInt
                     )
                 } finally {
                     releaseArrayRawData(hbHdl)
@@ -1594,6 +1632,8 @@ public class NativeEngineHost {
                     releaseArrayRawData(hrHdl)
                     releaseArrayRawData(hlHdl)
                     releaseArrayRawData(dstHdl)
+                    LibC.free(cDateTxt)
+                    LibC.free(cOverFmt)
                     LibC.free(cFilt)
                     LibC.free(cOutCs)
                     LibC.free(cInCs)
@@ -1603,9 +1643,9 @@ public class NativeEngineHost {
         }
 
         if (rc != 0) {
-            return (false, "LumenOptics V3 渲染失败 (${rc})", None)
+            return (false, "LumenOptics V3.5 渲染失败 (${rc})", false, None)
         }
-        return (true, "OK", Some(RenderedFrame(rgba8, w, h, elapsedMs, false, outputColorSpace, histL, histR, histG, histB)))
+        return (true, "OK", usedGpuInt != 0, Some(RenderedFrame(rgba8, w, h, elapsedMs, false, outputColorSpace, histL, histR, histG, histB)))
     }
 
     public func exportLumenV3ToPath(
@@ -1624,6 +1664,10 @@ public class NativeEngineHost {
         mFilterShift: Float32,
         printExposure: Float32,
         cameraFilter: String,
+        overscanActive: Bool,
+        overscanFormat: String,
+        dateImprintActive: Bool,
+        dateImprintText: String,
         outPath: String,
         mimeType: String,
         quality: UInt8,
@@ -1643,6 +1687,8 @@ public class NativeEngineHost {
             let cInCs = LibC.mallocCString(inputCs)
             let cOutCs = LibC.mallocCString(outputColorSpace)
             let cFilt = LibC.mallocCString(cameraFilter)
+            let cOverFmt = LibC.mallocCString(overscanFormat)
+            let cDateTxt = LibC.mallocCString(dateImprintText)
             let cPath = LibC.mallocCString(outPath)
             let cMime = LibC.mallocCString(mimeType)
             let cSw = LibC.mallocCString(softwareTag)
@@ -1654,6 +1700,8 @@ public class NativeEngineHost {
                     diffusionAmount, if (diffusionActive) { 1 } else { 0 },
                     grainAmount, if (grainActive) { 1 } else { 0 },
                     filmFormatMm, yFilterShift, mFilterShift, printExposure, cFilt,
+                    if (overscanActive) { 1 } else { 0 }, cOverFmt,
+                    if (dateImprintActive) { 1 } else { 0 }, cDateTxt,
                     cPath, cMime, quality, cSw, inout elapsedMs, errHdl.pointer, UInt32(errBuf.size)
                 )
             } finally {
@@ -1661,6 +1709,8 @@ public class NativeEngineHost {
                 LibC.free(cSw)
                 LibC.free(cMime)
                 LibC.free(cPath)
+                LibC.free(cDateTxt)
+                LibC.free(cOverFmt)
                 LibC.free(cFilt)
                 LibC.free(cOutCs)
                 LibC.free(cInCs)
@@ -1670,7 +1720,7 @@ public class NativeEngineHost {
         if (rc != 0) {
             return (false, cBufToString(errBuf), w, h, elapsedMs)
         }
-        return (true, "LumenOptics V3 Exported ${w}x${h}", w, h, elapsedMs)
+        return (true, "LumenOptics V3.5 Exported ${w}x${h}", w, h, elapsedMs)
     }
 
     public func setParams(paramsDeltaJson: String): (Bool, String) {

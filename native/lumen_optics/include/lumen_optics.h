@@ -8,13 +8,14 @@ extern "C" {
 #endif
 
 /*
- * LumenOptics V3.0 — Clean-Room Self-Developed Computational Optics & Spectral Film Engine
+ * LumenOptics V3.5 — Clean-Room Self-Developed Vulkan Compute + C++20 Optical Engine
  *
  * Clean-Room Guarantee:
- *   100% independently authored from public CIE 1931/2006 colorimetry, Planckian SPDs,
- *   Beer-Lambert dye absorption, 5-parameter Logistic H&D sensitometry, multi-scale
- *   Fresnel/Mie PSF diffusion, stochastic density-weighted grain, and perceptual
- *   hue-preserving gamut compression. Zero upstream SpektraLab / spektrafilm code or curves.
+ *   100% independently authored from public CIE 1931/2006 colorimetry, ACEScg AP1 working
+ *   space, least-squares fitted 5-parameter Logistic H&D sensitometry (36 profiles),
+ *   multi-scale Fresnel/Mie/Anamorphic PSF, density-weighted stochastic grain, clean-room
+ *   Vulkan 1.3 Compute Shader (SPIR-V), and clean-room 135/120/XPAN film gate + quartz date.
+ *   Zero upstream SpektraLab / spektrafilm code, volk, or curve arrays.
  */
 
 typedef struct {
@@ -45,18 +46,23 @@ typedef struct {
     float print_exposure;         /* 0.2 .. 4.0 (default 1.0) */
     const char* camera_filter;    /* "", "w8", "w15", "w21", "w25", "w58" */
     uint32_t grain_seed;
+    /* V3.5 Clean-Room Film Gate & Quartz Date Back */
+    int32_t overscan_active;      /* 1 = draw 135/120/XPAN/Polaroid sprocket film rebate */
+    const char* overscan_format;  /* "135", "120", "half", "xpan", "polaroid" */
+    int32_t date_imprint_active;  /* 1 = burn 90s glowing amber-red quartz LCD date stamp */
+    const char* date_imprint_text;/* e.g. "'26 12 10" */
+    int32_t force_cpu;            /* 0 = auto Vulkan Compute GPU, 1 = force CPU SIMD (benchmark) */
 } LumenRenderParams;
 
-/* Engine metadata */
+/* Engine metadata & Vulkan GPU status */
 const char* lumen_version(void);
 uint32_t lumen_preset_count(void);
 int32_t lumen_get_preset_info(uint32_t index, LumenPresetInfo* out_info);
+int32_t lumen_vulkan_ready(void);
+const char* lumen_vulkan_gpu_name(void);
+int32_t lumen_last_render_used_gpu(void);
 
-/*
- * Render clean-room LumenOptics optical pipeline from float32 RGB source to RGBA16 (0..65535).
- * Supports multi-threaded SIMD-friendly execution across mobile big.LITTLE cores.
- * Returns 0 on success, <0 on error. Writes render duration in ms to out_elapsed_ms if non-null.
- */
+/* Render clean-room LumenOptics optical pipeline to RGBA16 (0..65535) */
 int32_t lumen_render_f32_to_rgba16(
     const float* src_rgb_f32,
     uint32_t width,
@@ -66,9 +72,7 @@ int32_t lumen_render_f32_to_rgba16(
     double* out_elapsed_ms
 );
 
-/*
- * Fast preview path: renders directly to RGBA8 (for interactive live viewport & thumbnails).
- */
+/* Fast preview path: renders directly to RGBA8 via Vulkan Compute GPU (or CPU fallback) */
 int32_t lumen_render_f32_to_rgba8(
     const float* src_rgb_f32,
     uint32_t width,

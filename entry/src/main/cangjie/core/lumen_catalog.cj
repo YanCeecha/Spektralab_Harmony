@@ -57,6 +57,29 @@ public class LumenCatalog {
         return cached
     }
 
+    public static func getCategories(): Array<String> {
+        return ["全部", "自研原创", "经典彩负", "电影宽银幕", "风光反转", "银盐黑白", "实验与拍立得"]
+    }
+
+    public static func filterPresets(category: String, query: String): Array<LumenPresetOption> {
+        let q = query.trimAscii().toAsciiLower()
+        let out = ArrayList<LumenPresetOption>()
+        for (p in loadPresets()) {
+            let catOk = (category == "全部" || p.category == category)
+            if (!catOk) {
+                continue
+            }
+            if (!q.isEmpty()) {
+                let hay = "${p.name} ${p.id} ${p.category} ${p.isoLabel}".toAsciiLower()
+                if (!hay.contains(q)) {
+                    continue
+                }
+            }
+            out.add(p)
+        }
+        return out.toArray()
+    }
+
     public static func findPreset(id: String): Option<LumenPresetOption> {
         for (p in loadPresets()) {
             if (p.id == id) {

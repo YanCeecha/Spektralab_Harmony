@@ -1,0 +1,248 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcRgbBuf {
+    float srcRgb[];
+};
+
+layout(std430, binding = 1) readonly buffer HalRgbBuf {
+    float halRgb[];
+};
+
+layout(std430, binding = 2) readonly buffer DifRgbBuf {
+    float difRgb[];
+};
+
+layout(std430, binding = 3) writeonly buffer DstPackedBuf {
+    uint dstPacked[];
+};
+
+layout(std140, binding = 4) uniform LumenUbo {
+    uvec4 dims;          // x=width, y=height, z=gw, w=gh
+    uvec4 flags;         // x=inputIsLinear, y=needPsf, z=isMono, w=isInfrared
+    uvec4 flags2;        // x=output16Bit, y=grainSeed, z=unused, w=unused
+
+    vec4 inToAp1Row0;    // xyz
+    vec4 inToAp1Row1;
+    vec4 inToAp1Row2;
+
+    vec4 ap1ToOutRow0;   // xyz
+    vec4 ap1ToOutRow1;
+    vec4 ap1ToOutRow2;
+
+    vec4 specMixRow0;    // xyz
+    vec4 specMixRow1;
+    vec4 specMixRow2;
+
+    vec4 gainRgb;        // xyz = expGain * wratten * wbGain * headGain, w = chromaBoost
+    vec4 hdContrast;     // xyz = hdContrast * gammaMult, w = shoulderKnee
+    vec4 hdMidpoint;     // xyz = hdMidpoint, w = halAmt
+    vec4 hdShoulder;     // xyz = hdShoulder, w = difAmt
+    vec4 dMin;           // xyz = dMin, w = anaAmt
+    vec4 dMax;           // xyz = dMax, w = grainAmp
+    vec4 shadowTint;     // xyz = shadowTint, w = grainColorNoise
+    vec4 highlightTint;  // xyz = highlightTint, w = unused
+    vec4 anaColor;       // xyz = anamorphicColor, w = unused
+} u;
+
+float srgbToLinear(float c) {
+    if (c <= 0.0) return 0.0;
+    if (c <= 0.04045) return c / 12.92;
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+float linearToSrgb(float c) {
+    if (c <= 0.0) return 0.0;
+    if (c >= 1.0) return 1.0;
+    if (c <= 0.0031308) return c * 12.92;
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+float applyLogisticHD(float linVal, float k, float e0, float nu, float dMin, float dMax) {
+    float logE = log(max(linVal, 1e-5)) * 0.4342944819; // log10(linVal)
+    float ux = -(k * 2.302585093) * (logE - (e0 - 0.56));
+    ux = clamp(ux, -18.0, 18.0);
+    float t = 1.0 / pow(1.0 + exp(ux), nu);
+    float dBase = dMin * 0.12;
+    return dBase + (dMax - dBase) * t;
+}
+
+float fastGrainNoise(uint x, uint y, uint seed) {
+    uint h1 = (x * 374761393u) ^ (y * 668265263u) ^ (seed * 2246822519u);
+    h1 = (h1 ^ (h1 >> 13u)) * 1274126177u;
+    h1 ^= (h1 >> 16u);
+
+    uint h2 = ((x + 17u) * 2654435761u) ^ ((y + 31u) * 3266489917u) ^ (seed * 1597334677u);
+    h2 = (h2 ^ (h2 >> 13u)) * 2246822519u;
+    h2 ^= (h2 >> 16u);
+
+    float u1 = float(h1 & 0xFFFFu) * (1.0 / 65535.0);
+    float u2 = float(h2 & 0xFFFFu) * (1.0 / 65535.0);
+    return (u1 + u2 - 1.0);
+}
+
+vec3 sampleGlow(uint bufKind, float fx, float fy, uint gw, uint gh) {
+    uint gx0 = min(gw - 1u, uint(max(0.0, fx)));
+    uint gy0 = min(gh - 1u, uint(max(0.0, fy)));
+    uint gx1 = min(gw - 1u, gx0 + 1u);
+    uint gy1 = min(gh - 1u, gy0 + 1u);
+    float wx = fx - float(gx0);
+    float wy = fy - float(gy0);
+
+    uint i00 = (gy0 * gw + gx0) * 3u;
+    uint i10 = (gy0 * gw + gx1) * 3u;
+    uint i01 = (gy1 * gw + gx0) * 3u;
+    uint i11 = (gy1 * gw + gx1) * 3u;
+
+    float w00 = (1.0 - wx) * (1.0 - wy);
+    float w10 = wx * (1.0 - wy);
+    float w01 = (1.0 - wx) * wy;
+    float w11 = wx * wy;
+
+    if (bufKind == 0u) {
+        return vec3(
+            w00 * halRgb[i00] + w10 * halRgb[i10] + w01 * halRgb[i01] + w11 * halRgb[i11],
+            w00 * halRgb[i00 + 1u] + w10 * halRgb[i10 + 1u] + w01 * halRgb[i01 + 1u] + w11 * halRgb[i11 + 1u],
+            w00 * halRgb[i00 + 2u] + w10 * halRgb[i10 + 2u] + w01 * halRgb[i01 + 2u] + w11 * halRgb[i11 + 2u]
+        );
+    }
+    return vec3(
+        w00 * difRgb[i00] + w10 * difRgb[i10] + w01 * difRgb[i01] + w11 * difRgb[i11],
+        w00 * difRgb[i00 + 1u] + w10 * difRgb[i10 + 1u] + w01 * difRgb[i01 + 1u] + w11 * difRgb[i11 + 1u],
+        w00 * difRgb[i00 + 2u] + w10 * difRgb[i10 + 2u] + w01 * difRgb[i01 + 2u] + w11 * difRgb[i11 + 2u]
+    );
+}
+
+vec3 softGamutCompress(vec3 rgb, float shoulderKnee) {
+    float luma = max(0.0, dot(rgb, vec3(0.2722287, 0.6740818, 0.0536895)));
+    float compLuma = luma;
+    if (luma > shoulderKnee) {
+        float ex = luma - shoulderKnee;
+        float span = 1.0 - shoulderKnee;
+        compLuma = shoulderKnee + span * (ex / (ex + span));
+    }
+    float lumaScale = (luma > 1e-5) ? (compLuma / luma) : 1.0;
+    rgb *= lumaScale;
+
+    float hlMix = clamp((compLuma - 0.62) / 0.42, 0.0, 1.0);
+    hlMix = hlMix * hlMix * 0.42;
+    rgb = mix(rgb, vec3(compLuma), hlMix);
+
+    float minC = min(rgb.x, min(rgb.y, rgb.z));
+    if (minC < 0.0) {
+        float denom = max(1e-5, compLuma - minC);
+        float t = clamp(compLuma / denom, 0.0, 1.0);
+        rgb = mix(vec3(compLuma), rgb, t);
+    }
+    return clamp(rgb, vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint W = u.dims.x;
+    uint H = u.dims.y;
+    if (x >= W || y >= H) return;
+
+    uint idx = y * W + x;
+    uint idx3 = idx * 3u;
+    vec3 raw = vec3(srcRgb[idx3], srcRgb[idx3 + 1u], srcRgb[idx3 + 2u]);
+    vec3 lin = (u.flags.x != 0u)
+        ? max(raw, vec3(0.0))
+        : vec3(srgbToLinear(raw.x), srgbToLinear(raw.y), srgbToLinear(raw.z));
+
+    vec3 ap = vec3(
+        dot(u.inToAp1Row0.xyz, lin),
+        dot(u.inToAp1Row1.xyz, lin),
+        dot(u.inToAp1Row2.xyz, lin)
+    );
+    ap = max(vec3(0.0), ap * u.gainRgb.xyz);
+
+    if (u.flags.y != 0u && u.dims.z > 0u && u.dims.w > 0u) {
+        float fx = (u.dims.z > 1u && W > 1u) ? (float(x) * float(u.dims.z - 1u) / float(W - 1u)) : 0.0;
+        float fy = (u.dims.w > 1u && H > 1u) ? (float(y) * float(u.dims.w - 1u) / float(H - 1u)) : 0.0;
+        float halAmt = u.hdMidpoint.w;
+        float difAmt = u.hdShoulder.w;
+        float anaAmt = u.dMin.w;
+        if (halAmt > 0.01) {
+            ap += sampleGlow(0u, fx, fy, u.dims.z, u.dims.w) * (halAmt * 0.95);
+        }
+        if (difAmt > 0.01 || anaAmt > 0.01) {
+            vec3 dGlow = sampleGlow(1u, fx, fy, u.dims.z, u.dims.w);
+            if (difAmt > 0.01) {
+                ap += dGlow * (difAmt * 0.24);
+            }
+            if (anaAmt > 0.01) {
+                float dLum = dot(dGlow, vec3(0.272, 0.674, 0.054));
+                ap += u.anaColor.xyz * (dLum * anaAmt * 0.28);
+            }
+        }
+    }
+
+    vec3 em;
+    if (u.flags.w != 0u) {
+        float foliage = max(0.0, ap.y * 1.45 - ap.z * 0.65);
+        float irLum = max(0.0, 0.55 * ap.x + 0.85 * foliage - 0.35 * ap.z);
+        em = vec3(irLum);
+    } else if (u.flags.z != 0u) {
+        float mono = max(0.0, dot(ap, vec3(0.34, 0.54, 0.12)));
+        em = vec3(mono);
+    } else {
+        em = max(vec3(0.0), vec3(
+            dot(u.specMixRow0.xyz, ap),
+            dot(u.specMixRow1.xyz, ap),
+            dot(u.specMixRow2.xyz, ap)
+        ));
+    }
+
+    vec3 c = vec3(
+        applyLogisticHD(em.x, u.hdContrast.x, u.hdMidpoint.x, u.hdShoulder.x, u.dMin.x, u.dMax.x),
+        applyLogisticHD(em.y, u.hdContrast.y, u.hdMidpoint.y, u.hdShoulder.y, u.dMin.y, u.dMax.y),
+        applyLogisticHD(em.z, u.hdContrast.z, u.hdMidpoint.z, u.hdShoulder.z, u.dMin.z, u.dMax.z)
+    );
+
+    float lum = dot(c, vec3(0.2722287, 0.6740818, 0.0536895));
+    if (u.flags.z == 0u) {
+        c = mix(vec3(lum), c, u.gainRgb.w);
+    }
+    float clum = clamp(lum, 0.0, 1.0);
+    float shW = (1.0 - clum) * (1.0 - clum);
+    float hlW = clum * clum;
+    c += u.shadowTint.xyz * shW + u.highlightTint.xyz * hlW;
+
+    float grainAmp = u.dMax.w;
+    if (grainAmp > 1e-4) {
+        float cl = clamp(lum, 0.02, 0.98);
+        float env = 0.35 + 0.65 * sqrt(4.0 * cl * (1.0 - cl));
+        float gL = fastGrainNoise(x, y, u.flags2.y) * grainAmp * env;
+        float gCol = u.shadowTint.w;
+        if (gCol > 0.01 && u.flags.z == 0u) {
+            float nR = fastGrainNoise(x + 13u, y + 7u, u.flags2.y + 101u) * gCol * grainAmp * env;
+            float nB = fastGrainNoise(x + 29u, y + 19u, u.flags2.y + 307u) * gCol * grainAmp * env;
+            c += vec3(gL + nR, gL, gL + nB);
+        } else {
+            c += vec3(gL);
+        }
+    }
+
+    vec3 outLin = vec3(
+        dot(u.ap1ToOutRow0.xyz, c),
+        dot(u.ap1ToOutRow1.xyz, c),
+        dot(u.ap1ToOutRow2.xyz, c)
+    );
+    vec3 mapped = softGamutCompress(outLin, u.hdContrast.w);
+    vec3 enc = vec3(linearToSrgb(mapped.x), linearToSrgb(mapped.y), linearToSrgb(mapped.z));
+
+    if (u.flags2.x != 0u) {
+        uint r16 = uint(clamp(enc.x * 65535.0 + 0.5, 0.0, 65535.0));
+        uint g16 = uint(clamp(enc.y * 65535.0 + 0.5, 0.0, 65535.0));
+        uint b16 = uint(clamp(enc.z * 65535.0 + 0.5, 0.0, 65535.0));
+        dstPacked[idx * 2u]      = r16 | (g16 << 16u);
+        dstPacked[idx * 2u + 1u] = b16 | (65535u << 16u);
+    } else {
+        uint r8 = uint(clamp(enc.x * 255.0 + 0.5, 0.0, 255.0));
+        uint g8 = uint(clamp(enc.y * 255.0 + 0.5, 0.0, 255.0));
+        uint b8 = uint(clamp(enc.z * 255.0 + 0.5, 0.0, 255.0));
+        dstPacked[idx] = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
+    }
+}

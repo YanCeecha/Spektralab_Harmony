@@ -11,6 +11,7 @@ import ohos_app_cangjie_entry.ffi.RenderedFrame
 import ohos_app_cangjie_entry.ffi.VulkanDiagnostics
 import ohos_app_cangjie_entry.ffi.probeVulkanDevice
 import ohos_app_cangjie_entry.ffi.runEngineSmokeTest
+import ohos_app_cangjie_entry.ffi.runLumenBenchmark
 import ohos_app_cangjie_entry.ffi.setupEdgeFonts
 import ohos_app_cangjie_entry.ffi.stampExportJpegExif
 
@@ -112,11 +113,22 @@ public class RenderScheduler {
         }
     }
 
+    public func runLumenBenchmarkAsync(onDone: (String) -> Unit): Unit {
+        spawn {
+            var report = ""
+            synchronized(engineMutex) {
+                report = runLumenBenchmark()
+            }
+            onDone(report)
+        }
+    }
+
     public func openSampleAsync(
         params: FilmParams,
         onOpened: (DecodedPhotoResult) -> Unit,
         onRendered: (RenderUpdate) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        skipInitialRender!: Bool = false
     ): Unit {
         let renderParams = params.clone()
         if (renderParams.overscanActive) {
@@ -151,7 +163,9 @@ public class RenderScheduler {
                 if (!res.exifDate.isEmpty()) {
                     renderParams.dateImprintText = FilmParams.formatExifDateToQuartz(res.exifDate)
                 }
-                scheduleRender(renderParams, "live", 0, onRendered, onError)
+                if (!skipInitialRender) {
+                    scheduleRender(renderParams, "live", 0, onRendered, onError)
+                }
             } else {
                 onError(res.message)
             }
@@ -163,7 +177,8 @@ public class RenderScheduler {
         params: FilmParams,
         onOpened: (DecodedPhotoResult) -> Unit,
         onRendered: (RenderUpdate) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        skipInitialRender!: Bool = false
     ): Unit {
         let renderParams = params.clone()
         let dstIsP3 = (renderParams.outputColorSpace == "Display P3")
@@ -202,7 +217,9 @@ public class RenderScheduler {
                         if (!res.exifDate.isEmpty()) {
                             renderParams.dateImprintText = FilmParams.formatExifDateToQuartz(res.exifDate)
                         }
-                        scheduleRender(renderParams, "live", 0, onRendered, onError)
+                        if (!skipInitialRender) {
+                            scheduleRender(renderParams, "live", 0, onRendered, onError)
+                        }
                     } else {
                         onError(res.message)
                     }
@@ -286,7 +303,7 @@ public class RenderScheduler {
         }
     }
 
-    // V3.0 Clean-Room LumenOptics Ultra-Fast Live Render (<45ms on nova 14 Pro!)
+    // V3.5 Clean-Room LumenOptics Vulkan 1.3 Compute GPU Live Render (<25ms on Maleoon 920C!)
     public func scheduleLumenRender(
         presetId: String,
         params: FilmParams,
@@ -307,12 +324,13 @@ public class RenderScheduler {
             }
             var ok = false
             var msg = ""
+            var usedGpu = false
             var frameOpt: Option<RenderedFrame> = None
             synchronized(engineMutex) {
                 if (pendingSeq.load() != seq) {
                     return
                 }
-                let (s, m, f) = host.renderLumenV3(
+                let (s, m, gpu, f) = host.renderLumenV3(
                     presetId,
                     p.outputColorSpace,
                     Float32(p.exposureCompensationEv),
@@ -328,6 +346,10 @@ public class RenderScheduler {
                     Float32(p.mFilterShift),
                     Float32(p.printExposure),
                     p.cameraFilter,
+                    p.overscanActive,
+                    p.overscanFormat,
+                    p.dateImprintActive,
+                    p.dateImprintText,
                     skyEv,
                     skyHorizon,
                     subjectEv,
@@ -336,13 +358,14 @@ public class RenderScheduler {
                 )
                 ok = s
                 msg = m
+                usedGpu = gpu
                 frameOpt = f
             }
             if (pendingSeq.load() != seq) {
                 return
             }
             match (frameOpt) {
-                case Some(f) => onRendered(RenderUpdate(f, "lumen_v3", seq))
+                case Some(f) => onRendered(RenderUpdate(f, if (usedGpu) { "lumen_gpu" } else { "lumen_cpu" }, seq))
                 case None =>
                     if (!ok && !msg.isEmpty()) {
                         onError(msg)
@@ -362,10 +385,10 @@ public class RenderScheduler {
     ): Unit {
         let p = params.clone()
         spawn {
-            onProgress("LumenOptics V3.0 全分辨率 16-bit 物理计算中...", 35.0)
+            onProgress("LumenOptics V3.5 Vulkan GPU 全分辨率 16-bit 物理计算中...", 35.0)
             var res: (Bool, String, UInt32, UInt32, Float64) = (false, "Engine busy", 0, 0, 0.0)
             synchronized(engineMutex) {
-                let sw = "SpektraLab LumenOptics V3 (${presetName})"
+                let sw = "SpektraLab LumenOptics V3.5 (${presetName})"
                 res = host.exportLumenV3ToPath(
                     presetId,
                     p.outputColorSpace,
@@ -382,6 +405,10 @@ public class RenderScheduler {
                     Float32(p.mFilterShift),
                     Float32(p.printExposure),
                     p.cameraFilter,
+                    p.overscanActive,
+                    p.overscanFormat,
+                    p.dateImprintActive,
+                    p.dateImprintText,
                     sandboxOutPath,
                     p.exportFormat,
                     p.exportQuality,
@@ -391,7 +418,7 @@ public class RenderScheduler {
                     stampExportJpegExif(sandboxOutPath, sw, exifDate)
                 }
             }
-            onProgress("LumenOptics V3.0 编码写入完成", 95.0)
+            onProgress("LumenOptics V3.5 编码写入完成", 95.0)
             onDone(res[0], res[1], res[2], res[3], res[4])
         }
     }
