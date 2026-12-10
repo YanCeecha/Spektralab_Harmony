@@ -1,6 +1,7 @@
 package ohos_app_cangjie_entry.ffi
 
 import std.collection.ArrayList
+import std.convert.Parsable
 
 // Exact C ABI mirror of third_party/SpektraLab/engine/include/spektralab/spk_engine.h
 // and entry/src/main/cpp/include/spk_ohos_io.h
@@ -86,6 +87,7 @@ foreign {
     ): Int32
     func spk_print_lut_catalog(engine: CPointer<Unit>): CString
     func spk_cancel(session: CPointer<Unit>, progressId: CPointer<UInt8>): Unit
+    func spk_progress(session: CPointer<Unit>, progressId: CPointer<UInt8>, outJson: CPointer<CPointer<UInt8>>): Int32
     func spk_result_free(result: CPointer<SpkResult>): Unit
     func spk_session_release(session: CPointer<Unit>): Unit
 
@@ -245,6 +247,74 @@ foreign {
         msgCap: UInt32
     ): Int32
     func spk_ohos_cam_stop(): Unit
+    func spk_ohos_scan_profiles(
+        resourcesDir: CString,
+        outTsv: CPointer<UInt8>,
+        outCap: UInt32
+    ): Int32
+    func spk_ohos_pack_rgba16_to_tiff_path(
+        rgba16: CPointer<UInt16>,
+        width: UInt32,
+        height: UInt32,
+        rowStridePx: UInt32,
+        outPath: CString,
+        softwareTag: CString,
+        outputColorSpace: CString,
+        errBuf: CPointer<UInt8>,
+        errCap: UInt32
+    ): Int32
+    func spk_ohos_decode_path_to_rgba8(
+        path: CString,
+        maxLongEdge: UInt32,
+        outRgba8: CPointer<UInt8>,
+        outCap: UInt32,
+        outW: CPointer<UInt32>,
+        outH: CPointer<UInt32>
+    ): Int32
+    func spk_ohos_render_film_thumb_rgba8(
+        srcRgba8: CPointer<UInt8>,
+        srcW: UInt32,
+        srcH: UInt32,
+        filmStyle: Int32,
+        dstW: UInt32,
+        dstH: UInt32,
+        outRgba8: CPointer<UInt8>
+    ): Unit
+    func spk_ohos_compose_gallery_frame_jpeg(
+        srcImgPath: CString,
+        outPath: CString,
+        frameStyle: Int32,
+        filmName: CString,
+        exifText: CString,
+        quality: UInt8,
+        isDisplayP3: Int32,
+        errBuf: CPointer<UInt8>,
+        errCap: UInt32
+    ): Int32
+    func spk_ohos_compose_contact_sheet_jpeg(
+        pathsNewlineSep: CString,
+        outPath: CString,
+        headerTitle: CString,
+        filmRebate: CString,
+        quality: UInt8,
+        isDisplayP3: Int32,
+        errBuf: CPointer<UInt8>,
+        errCap: UInt32
+    ): Int32
+    func spk_ohos_apply_local_exposure_f32(
+        srcRgb: CPointer<Float32>,
+        dstRgb: CPointer<Float32>,
+        width: UInt32,
+        height: UInt32,
+        inputIsLinear: Int32,
+        skyEv: Float32,
+        skyHorizon: Float32,
+        subjectEv: Float32,
+        subjectCx: Float32,
+        subjectCy: Float32,
+        brushData: CPointer<Float32>,
+        brushCount: UInt32
+    ): Unit
     func spk_ohos_engine_smoke_test(
         resourcesDir: CString,
         outJson: CPointer<UInt8>,
@@ -618,6 +688,162 @@ public func camReceiverStop(): Unit {
     }
 }
 
+public func scanBundledProfiles(resourcesDir: String): String {
+    let outBuf = Array<UInt8>(32768, repeat: 0)
+    let count: Int32 = unsafe {
+        let cDir = LibC.mallocCString(resourcesDir)
+        let handle = acquireArrayRawData(outBuf)
+        try {
+            spk_ohos_scan_profiles(cDir, handle.pointer, UInt32(outBuf.size))
+        } finally {
+            releaseArrayRawData(handle)
+            LibC.free(cDir)
+        }
+    }
+    if (count <= 0) {
+        return ""
+    }
+    return cBufToString(outBuf)
+}
+
+public func decodePathToRgba8(path: String, maxLongEdge: UInt32): (Array<UInt8>, UInt32, UInt32) {
+    if (path.isEmpty()) {
+        return (Array<UInt8>(), 0, 0)
+    }
+    let cap = Int64(maxLongEdge) * Int64(maxLongEdge) * 4
+    let buf = Array<UInt8>(if (cap > 0) { cap } else { 640 * 640 * 4 }, repeat: 0)
+    var outW: UInt32 = 0
+    var outH: UInt32 = 0
+    let rc: Int32 = unsafe {
+        let cPath = LibC.mallocCString(path)
+        let hdl = acquireArrayRawData(buf)
+        try {
+            spk_ohos_decode_path_to_rgba8(cPath, maxLongEdge, hdl.pointer, UInt32(buf.size), inout outW, inout outH)
+        } finally {
+            releaseArrayRawData(hdl)
+            LibC.free(cPath)
+        }
+    }
+    if (rc != 0 || outW == 0 || outH == 0) {
+        return (Array<UInt8>(), 0, 0)
+    }
+    let exactBytes = Int64(outW) * Int64(outH) * 4
+    if (exactBytes == buf.size) {
+        return (buf, outW, outH)
+    }
+    return (buf.slice(0, exactBytes), outW, outH)
+}
+
+public func renderFilmThumbRgba8(
+    srcRgba: Array<UInt8>,
+    srcW: UInt32,
+    srcH: UInt32,
+    filmStyle: Int32,
+    dstW: UInt32,
+    dstH: UInt32
+): Array<UInt8> {
+    if (srcRgba.size == 0 || srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) {
+        return Array<UInt8>()
+    }
+    let outBuf = Array<UInt8>(Int64(dstW) * Int64(dstH) * 4, repeat: 0)
+    unsafe {
+        let srcHdl = acquireArrayRawData(srcRgba)
+        let dstHdl = acquireArrayRawData(outBuf)
+        try {
+            spk_ohos_render_film_thumb_rgba8(
+                srcHdl.pointer, srcW, srcH, filmStyle, dstW, dstH, dstHdl.pointer
+            )
+        } finally {
+            releaseArrayRawData(dstHdl)
+            releaseArrayRawData(srcHdl)
+        }
+    }
+    return outBuf
+}
+
+public func composeGalleryFrameJpeg(
+    srcImgPath: String,
+    outPath: String,
+    frameStyle: Int32,
+    filmName: String,
+    exifText: String,
+    quality: UInt8,
+    isDisplayP3: Bool
+): (Bool, String) {
+    let errBuf = Array<UInt8>(256, repeat: 0)
+    let rc: Int32 = unsafe {
+        let cSrc = LibC.mallocCString(srcImgPath)
+        let cOut = LibC.mallocCString(outPath)
+        let cFilm = LibC.mallocCString(filmName)
+        let cExif = LibC.mallocCString(exifText)
+        let errHdl = acquireArrayRawData(errBuf)
+        try {
+            spk_ohos_compose_gallery_frame_jpeg(
+                cSrc, cOut, frameStyle, cFilm, cExif, quality,
+                if (isDisplayP3) { 1 } else { 0 },
+                errHdl.pointer, UInt32(errBuf.size)
+            )
+        } finally {
+            releaseArrayRawData(errHdl)
+            LibC.free(cExif)
+            LibC.free(cFilm)
+            LibC.free(cOut)
+            LibC.free(cSrc)
+        }
+    }
+    if (rc != 0) {
+        return (false, cBufToString(errBuf))
+    }
+    return (true, "OK")
+}
+
+public func composeContactSheetJpeg(
+    framePaths: Array<String>,
+    outPath: String,
+    headerTitle: String,
+    filmRebate: String,
+    quality: UInt8,
+    isDisplayP3: Bool
+): (Bool, String) {
+    var joined = ""
+    for (p in framePaths) {
+        if (!p.isEmpty()) {
+            if (!joined.isEmpty()) {
+                joined += "\n"
+            }
+            joined += p
+        }
+    }
+    if (joined.isEmpty()) {
+        return (false, "没有可用于拼合联系表的底片")
+    }
+    let errBuf = Array<UInt8>(256, repeat: 0)
+    let rc: Int32 = unsafe {
+        let cPaths = LibC.mallocCString(joined)
+        let cOut = LibC.mallocCString(outPath)
+        let cHdr = LibC.mallocCString(headerTitle)
+        let cReb = LibC.mallocCString(filmRebate)
+        let errHdl = acquireArrayRawData(errBuf)
+        try {
+            spk_ohos_compose_contact_sheet_jpeg(
+                cPaths, cOut, cHdr, cReb, quality,
+                if (isDisplayP3) { 1 } else { 0 },
+                errHdl.pointer, UInt32(errBuf.size)
+            )
+        } finally {
+            releaseArrayRawData(errHdl)
+            LibC.free(cReb)
+            LibC.free(cHdr)
+            LibC.free(cOut)
+            LibC.free(cPaths)
+        }
+    }
+    if (rc != 0) {
+        return (false, cBufToString(errBuf))
+    }
+    return (true, "OK")
+}
+
 public func runEngineSmokeTest(resourcesDir: String): String {
     let outBuf = Array<UInt8>(2048, repeat: 0)
     unsafe {
@@ -728,6 +954,19 @@ public class NativeEngineHost {
     private var sessionPtr: CPointer<Unit> = CPointer<Unit>()
     private var currentWidth: UInt32 = 0
     private var currentHeight: UInt32 = 0
+    private var cachedDecoded: SpkOhosDecodedImage = SpkOhosDecodedImage()
+    private var hasCachedDecoded: Bool = false
+
+    private func releaseCachedDecoded(): Unit {
+        if (hasCachedDecoded) {
+            var tmp = cachedDecoded
+            cachedDecoded = SpkOhosDecodedImage()
+            hasCachedDecoded = false
+            unsafe {
+                spk_ohos_free_decoded(inout tmp)
+            }
+        }
+    }
 
     public prop isReady: Bool {
         get() { !enginePtr.isNull() }
@@ -901,6 +1140,7 @@ public class NativeEngineHost {
     ): DecodedPhotoResult {
         var decoded = decodedIn
         closeSession()
+        releaseCachedDecoded()
 
         let origW = decoded.originalWidth
         let origH = decoded.originalHeight
@@ -956,11 +1196,13 @@ public class NativeEngineHost {
                 }
             } finally {
                 LibC.free(cParams)
-                spk_ohos_free_decoded(inout decoded)
             }
         }
 
         if (sessionPtr.isNull()) {
+            unsafe {
+                spk_ohos_free_decoded(inout decoded)
+            }
             let errMsg = unsafe {
                 let s = spk_last_error(enginePtr)
                 if (s.isNull()) { "spk_open failed" } else { s.toString() }
@@ -968,12 +1210,136 @@ public class NativeEngineHost {
             return DecodedPhotoResult.fail(errMsg)
         }
 
+        // Retain clean unedited float32 source so Phase 2.1-B Pre-Emulsion Dodge & Burn can re-apply
+        // linear local exposure without re-decoding from disk or losing precision.
+        cachedDecoded = decoded
+        hasCachedDecoded = true
         currentWidth = img.width
         currentHeight = img.height
         return DecodedPhotoResult(
             true, openMsg, origRgba, img.width, img.height, origW, origH,
             isRaw, isLin, inputCs, rawInfo, dstIsP3, exifSum, exifDt
         )
+    }
+
+    public func reopenWithLocalExposure(
+        paramsJson: String,
+        skyEv: Float32,
+        skyHorizon: Float32,
+        subjectEv: Float32,
+        subjectCx: Float32,
+        subjectCy: Float32,
+        brushFloats: Array<Float32>,
+        brushCount: UInt32
+    ): (Bool, String) {
+        if (enginePtr.isNull() || !hasCachedDecoded || cachedDecoded.rgbF32.isNull() || cachedDecoded.width == 0 || cachedDecoded.height == 0) {
+            return (false, "当前无可用底片源，无法应用局部加减光")
+        }
+        let w = cachedDecoded.width
+        let h = cachedDecoded.height
+        let isIdentity = (skyEv > -0.005 && skyEv < 0.005) &&
+            (subjectEv > -0.005 && subjectEv < 0.005) &&
+            (brushCount == 0)
+
+        var newSession = CPointer<Unit>()
+        var outJsonPtr = CPointer<UInt8>()
+        var openMsg = ""
+
+        if (isIdentity) {
+            var img = SpkImage()
+            img.data = cachedDecoded.rgbF32
+            img.width = w
+            img.height = h
+            img.channels = 3
+            unsafe {
+                let cParams = LibC.mallocCString(paramsJson)
+                try {
+                    newSession = spk_open(enginePtr, inout img, cParams, inout outJsonPtr)
+                    if (!outJsonPtr.isNull()) {
+                        let cs = CString(outJsonPtr)
+                        openMsg = cs.toString()
+                        spk_string_free(cs)
+                    }
+                } finally {
+                    LibC.free(cParams)
+                }
+            }
+        } else {
+            let totalFloats = Int64(w) * Int64(h) * 3
+            let modBuf = Array<Float32>(totalFloats, repeat: 0.0)
+            let safeCount = if (brushFloats.size >= Int64(brushCount) * 4) { brushCount } else { UInt32(brushFloats.size / 4) }
+            unsafe {
+                let dstHandle = acquireArrayRawData(modBuf)
+                let cParams = LibC.mallocCString(paramsJson)
+                try {
+                    if (safeCount > 0 && brushFloats.size > 0) {
+                        let brushHandle = acquireArrayRawData(brushFloats)
+                        try {
+                            spk_ohos_apply_local_exposure_f32(
+                                cachedDecoded.rgbF32,
+                                dstHandle.pointer,
+                                w,
+                                h,
+                                cachedDecoded.inputIsLinear,
+                                skyEv,
+                                skyHorizon,
+                                subjectEv,
+                                subjectCx,
+                                subjectCy,
+                                brushHandle.pointer,
+                                safeCount
+                            )
+                        } finally {
+                            releaseArrayRawData(brushHandle)
+                        }
+                    } else {
+                        spk_ohos_apply_local_exposure_f32(
+                            cachedDecoded.rgbF32,
+                            dstHandle.pointer,
+                            w,
+                            h,
+                            cachedDecoded.inputIsLinear,
+                            skyEv,
+                            skyHorizon,
+                            subjectEv,
+                            subjectCx,
+                            subjectCy,
+                            CPointer<Float32>(),
+                            0
+                        )
+                    }
+
+                    var img = SpkImage()
+                    img.data = dstHandle.pointer
+                    img.width = w
+                    img.height = h
+                    img.channels = 3
+                    newSession = spk_open(enginePtr, inout img, cParams, inout outJsonPtr)
+                    if (!outJsonPtr.isNull()) {
+                        let cs = CString(outJsonPtr)
+                        openMsg = cs.toString()
+                        spk_string_free(cs)
+                    }
+                } finally {
+                    LibC.free(cParams)
+                    releaseArrayRawData(dstHandle)
+                }
+            }
+        }
+
+        if (newSession.isNull()) {
+            let errMsg = unsafe {
+                let s = spk_last_error(enginePtr)
+                if (s.isNull()) { "局部加减光重开暗房会话失败" } else { s.toString() }
+            }
+            return (false, errMsg)
+        }
+
+        closeSession()
+        sessionPtr = newSession
+        currentWidth = w
+        currentHeight = h
+        return (true, openMsg)
     }
 
     public func setParams(paramsDeltaJson: String): (Bool, String) {
@@ -1303,8 +1669,130 @@ public class NativeEngineHost {
         return (true, "Exported ${outW}x${outH}", outW, outH, elapsed)
     }
 
+    // Lock-free progress query during active full-resolution render (spk_progress)
+    public func queryProgress(): (String, Float64) {
+        let sess = sessionPtr
+        if (sess.isNull()) {
+            return ("", 0.0)
+        }
+        var outJsonPtr = CPointer<UInt8>()
+        var jsonStr = ""
+        let st: Int32 = unsafe {
+            let code = spk_progress(sess, CPointer<UInt8>(), inout outJsonPtr)
+            if (!outJsonPtr.isNull()) {
+                let cs = CString(outJsonPtr)
+                jsonStr = cs.toString()
+                spk_string_free(cs)
+            }
+            code
+        }
+        if (st != SPK_OK || jsonStr.isEmpty()) {
+            return ("", 0.0)
+        }
+        var stage = ""
+        var pct: Float64 = 0.0
+        match (jsonStr.indexOf("\"stage\":\"")) {
+            case Some(idx) =>
+                let start = idx + 9
+                if (start < jsonStr.size) {
+                    let rest = jsonStr[start..jsonStr.size]
+                    match (rest.indexOf("\"")) {
+                        case Some(endIdx) => stage = rest[0..endIdx]
+                        case None => ()
+                    }
+                }
+            case None => ()
+        }
+        match (jsonStr.indexOf("\"pct\":")) {
+            case Some(idx) =>
+                let start = idx + 6
+                if (start < jsonStr.size) {
+                    let rest = jsonStr[start..jsonStr.size]
+                    var endPos: Int64 = 0
+                    let bytes = rest.toArray()
+                    while (endPos < bytes.size) {
+                        let b = bytes[endPos]
+                        if ((b >= 48 && b <= 57) || b == 46 || b == 45) {
+                            endPos += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if (endPos > 0) {
+                        try {
+                            pct = Float64.parse(rest[0..endPos])
+                        } catch (_: Exception) {}
+                    }
+                }
+            case None => ()
+        }
+        return (stage, pct)
+    }
+
+    public func exportFullToTiffPath(
+        outPath: String,
+        softwareTag: String,
+        outputColorSpace: String
+    ): (Bool, String, UInt32, UInt32, Float64) {
+        if (sessionPtr.isNull()) {
+            return (false, "No active session", 0, 0, 0.0)
+        }
+        var res = SpkResult()
+        let st: Int32 = unsafe {
+            let cTier = LibC.mallocCString("full")
+            try {
+                spk_render(sessionPtr, cTier, inout res)
+            } finally {
+                LibC.free(cTier)
+            }
+        }
+        if (st == SPK_ERR_CANCELLED) {
+            unsafe { spk_result_free(inout res) }
+            return (false, "已取消导出", 0, 0, 0.0)
+        }
+        if (st != SPK_OK || res.rgba16.isNull() || res.width == 0 || res.height == 0) {
+            let errMsg = unsafe {
+                let s = spk_last_error(enginePtr)
+                if (s.isNull()) { "spk_render(full) failed (${st})" } else { s.toString() }
+            }
+            unsafe { spk_result_free(inout res) }
+            return (false, errMsg, 0, 0, 0.0)
+        }
+
+        let outW = res.width
+        let outH = res.height
+        let elapsed = res.elapsedMs
+        let errBuf = Array<UInt8>(256, repeat: 0)
+        let packRc: Int32 = unsafe {
+            let cPath = LibC.mallocCString(outPath)
+            let cSw = LibC.mallocCString(softwareTag)
+            let cOutCs = LibC.mallocCString(outputColorSpace)
+            let errHandle = acquireArrayRawData(errBuf)
+            try {
+                spk_ohos_pack_rgba16_to_tiff_path(
+                    res.rgba16, res.width, res.height, res.rowStridePx,
+                    cPath, cSw, cOutCs, errHandle.pointer, UInt32(errBuf.size)
+                )
+            } finally {
+                releaseArrayRawData(errHandle)
+                LibC.free(cOutCs)
+                LibC.free(cSw)
+                LibC.free(cPath)
+                spk_result_free(inout res)
+            }
+        }
+
+        trimPool(0)
+
+        if (packRc != 0) {
+            return (false, "16-bit TIFF 写入失败: ${cBufToString(errBuf)}", outW, outH, elapsed)
+        }
+        return (true, "Exported 16-bit TIFF ${outW}x${outH}", outW, outH, elapsed)
+    }
+
     public func destroy(): Unit {
         closeSession()
+        releaseCachedDecoded()
         if (!enginePtr.isNull()) {
             unsafe {
                 spk_trim_pool(enginePtr, UIntNative(0))

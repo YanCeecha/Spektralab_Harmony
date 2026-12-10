@@ -1,7 +1,9 @@
 package ohos_app_cangjie_entry.core
 
-import std.sync.Mutex
+import std.collection.ArrayList
+import std.sync.AtomicBool
 import std.sync.AtomicInt64
+import std.sync.Mutex
 import kit.PerformanceAnalysisKit.Hilog
 import ohos_app_cangjie_entry.ffi.DecodedPhotoResult
 import ohos_app_cangjie_entry.ffi.NativeEngineHost
@@ -41,6 +43,8 @@ public class RenderScheduler {
     private var lastRenderedShootSig: String = ""
     private var lastRenderedTier: String = ""
     private var lastOutputColorSpace: String = "sRGB"
+    private let exportCancelled = AtomicBool(false)
+    private let exportActive = AtomicBool(false)
     private var resourcesDir: String = ""
     private var vulkanInfo: VulkanDiagnostics = probeVulkanDevice()
     private var forceStripedOnMobile: Bool = false
@@ -86,6 +90,8 @@ public class RenderScheduler {
             var msg = ""
             synchronized(engineMutex) {
                 setupEdgeFonts(resDir)
+                let scannedCount = StockCatalog.loadFromResourcesDir(resDir)
+                Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Dynamic StockCatalog loaded: ${scannedCount} measured profiles"])
                 let (s, m) = host.initialize(resDir)
                 ok = s
                 msg = m
@@ -280,6 +286,77 @@ public class RenderScheduler {
         }
     }
 
+    // Phase 2.1-B: Clean-Room Linear Pre-Emulsion Physical Dodge & Burn
+    // Applies Sky GND + Subject radial + darkroom brush strokes in linear irradiance space
+    // BEFORE 81-nm emulsion H&D curves, halation, and grain, then re-renders live tier.
+    public func applyLocalExposureAsync(
+        params: FilmParams,
+        skyEv: Float32,
+        skyHorizon: Float32,
+        subjectEv: Float32,
+        subjectCx: Float32,
+        subjectCy: Float32,
+        brushFloats: Array<Float32>,
+        brushCount: UInt32,
+        onRendered: (RenderUpdate) -> Unit,
+        onError: (String) -> Unit
+    ): Unit {
+        let renderParams = params.clone()
+        let wireJson = renderParams.toWireJson(forceStripedOnMobile)
+        let outCs = renderParams.outputColorSpace
+        lastOutputColorSpace = outCs
+        let seq = pendingSeq.fetchAdd(1) + 1
+        host.cancelSession()
+        spawn {
+            // Brief coalescing check if user is rapidly dragging a local-exposure slider
+            if (pendingSeq.load() != seq) {
+                return
+            }
+            var okReopen = false
+            var reopenMsg = ""
+            var frameOpt: Option<RenderedFrame> = None
+            synchronized(engineMutex) {
+                if (pendingSeq.load() != seq) {
+                    return
+                }
+                let (s, m) = host.reopenWithLocalExposure(
+                    wireJson,
+                    skyEv,
+                    skyHorizon,
+                    subjectEv,
+                    subjectCx,
+                    subjectCy,
+                    brushFloats,
+                    brushCount
+                )
+                okReopen = s
+                reopenMsg = m
+                if (okReopen) {
+                    lastRenderedShootSig = ""
+                    lastRenderedTier = ""
+                    Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Pre-emulsion local exposure applied: sky=${skyEv}EV subj=${subjectEv}EV brushes=${brushCount}"])
+                    let (rok, rerr, f) = host.renderTier("live", preferReprint: false, outputColorSpace: outCs)
+                    if (rok) {
+                        frameOpt = f
+                    } else if (rerr != "CANCELLED") {
+                        reopenMsg = rerr
+                    }
+                }
+            }
+            if (pendingSeq.load() != seq) {
+                return
+            }
+            match (frameOpt) {
+                case Some(f) =>
+                    onRendered(RenderUpdate(f, "live", seq))
+                case None =>
+                    if (!okReopen && !reopenMsg.isEmpty() && reopenMsg != "CANCELLED") {
+                        onError(reopenMsg)
+                    }
+            }
+        }
+    }
+
     // RFC-023 Scene Latitude: measure real dynamic range & auto-apply physical highlight/shadow roll-off
     public func applyAutoSceneLatitudeAsync(
         enable: Bool,
@@ -433,11 +510,28 @@ public class RenderScheduler {
         }
     }
 
+    public static func formatEngineStage(rawStage: String): String {
+        if (rawStage.isEmpty()) { return "81 波长 Vulkan 光谱计算中..." }
+        if (rawStage.contains("film") || rawStage.contains("exposure")) { return "底片乳剂光谱曝光与显影..." }
+        if (rawStage.contains("halation") || rawStage.contains("diffusion") || rawStage.contains("blur")) { return "物理光晕与光学扩散模拟..." }
+        if (rawStage.contains("grain")) { return "银盐微粒统计物理合成..." }
+        if (rawStage.contains("print") || rawStage.contains("enlarger")) { return "暗房放大机相纸光学印相..." }
+        if (rawStage.contains("scan") || rawStage.contains("glare")) { return "底片扫描仪与广色域映射..." }
+        if (rawStage.contains("overscan") || rawStage.contains("edge")) { return "胶片片边齿孔与日期曝光..." }
+        return "81 波长暗房冲印 (${rawStage})..."
+    }
+
+    public func cancelActiveExport(): Unit {
+        exportCancelled.store(true)
+        host.cancelSession()
+    }
+
     public func exportFullToSandboxAsync(
         params: FilmParams,
         outPath: String,
         exifDate: String,
         filmDisplayName: String,
+        onProgress: (String, Float64) -> Unit,
         onDone: (Bool, String, UInt32, UInt32, Float64) -> Unit
     ): Unit {
         let fullJson = params.toWireJson(true)
@@ -445,23 +539,171 @@ public class RenderScheduler {
         let quality = params.exportQuality
         let outCs = params.outputColorSpace
         let keepExif = params.exportKeepExif
+        exportCancelled.store(false)
+        exportActive.store(true)
         host.cancelSession()
+
+        // Background progress poller via upstream spk_progress()
+        spawn {
+            while (exportActive.load()) {
+                let (st, pct) = host.queryProgress()
+                let clamped = if (pct < 2.0) { 2.0 } else if (pct > 96.0) { 96.0 } else { pct }
+                onProgress(formatEngineStage(st), clamped)
+                sleep(Duration.millisecond * 140)
+            }
+        }
+
         spawn {
             var result = (false, "Engine busy", UInt32(0), UInt32(0), 0.0)
             synchronized(engineMutex) {
-                let (okSet, errSet) = host.setParams(fullJson)
-                if (!okSet) {
-                    result = (false, errSet, UInt32(0), UInt32(0), 0.0)
+                if (exportCancelled.load()) {
+                    result = (false, "已取消导出", UInt32(0), UInt32(0), 0.0)
                 } else {
-                    result = host.exportFullToPath(outPath, mime, quality, outCs)
+                    let (okSet, errSet) = host.setParams(fullJson)
+                    if (!okSet) {
+                        result = (false, errSet, UInt32(0), UInt32(0), 0.0)
+                    } else if (mime == "image/tiff") {
+                        onProgress("正在写入 16-bit 无损 TIFF 归档...", 92.0)
+                        result = host.exportFullToTiffPath(
+                            outPath,
+                            "SpektraLab Harmony - ${filmDisplayName} (16-bit)",
+                            outCs
+                        )
+                    } else {
+                        result = host.exportFullToPath(outPath, mime, quality, outCs)
+                    }
                 }
             }
+            exportActive.store(false)
             if (result[0] && keepExif && mime == "image/jpeg") {
                 // Stamp SpektraLab film metadata into Software tag ONLY (strict 7-bit ASCII for EXIF 0x0131;
                 // do NOT backdate DateTimeOriginal so Huawei Gallery keeps the export at the top!)
                 stampExportJpegExif(outPath, "SpektraLab Harmony - ${filmDisplayName}", "")
             }
+            if (result[0]) {
+                onProgress("冲印完成 · 正在保存...", 100.0)
+            }
             onDone(result[0], result[1], result[2], result[3], result[4])
+        }
+    }
+
+    // Batch develop & export an entire Film Roll at full resolution with live progress + cancellation!
+    public func exportRollBatchToSandboxAsync(
+        items: Array<PhotoRollItem>,
+        outDir: String,
+        isPng: Bool,
+        onProgress: (String, Float64) -> Unit,
+        onDone: (Bool, String, Array<String>) -> Unit
+    ): Unit {
+        let total = items.size
+        if (total == 0) {
+            onDone(false, "胶卷卷轴为空", Array<String>())
+            return
+        }
+        exportCancelled.store(false)
+        exportActive.store(true)
+        host.cancelSession()
+
+        let ext = if (isPng) { "png" } else { "jpg" }
+        let mime = if (isPng) { "image/png" } else { "image/jpeg" }
+
+        spawn {
+            let exportedPaths = ArrayList<String>()
+            var failReason = ""
+            for (i in 0..total) {
+                if (exportCancelled.load()) {
+                    failReason = "已取消整卷冲印（已完成 ${exportedPaths.size}/${total} 张）"
+                    break
+                }
+                let item = items[i]
+                let frameParams = item.params.clone()
+                let basePct = (Float64(i) / Float64(total)) * 100.0
+                onProgress("整卷冲印 ${i + 1}/${total} · 正在解码 ${item.title}...", basePct + 3.0)
+
+                let outPath = "${outDir}/roll_export_${i + 1}.${ext}"
+                var frameOk = false
+                synchronized(engineMutex) {
+                    var opened: DecodedPhotoResult = DecodedPhotoResult.fail("解码失败")
+                    let dstIsP3 = (frameParams.outputColorSpace == "Display P3")
+                    if (item.isDemo) {
+                        opened = host.openSampleImage(1280, 800, dstIsP3, { inCs: String, isLin: Bool =>
+                            frameParams.inputColorSpace = inCs
+                            frameParams.inputCctfDecoding = !isLin
+                            return frameParams.toWireJson(true)
+                        })
+                    } else {
+                        let decodeCap: UInt32 = if (vulkanInfo.deviceLocalMemoryMB > 0 && vulkanInfo.deviceLocalMemoryMB < 3072) {
+                            3200
+                        } else {
+                            4096
+                        }
+                        match (MediaBridge.withReadOnlyFd<DecodedPhotoResult>(item.uri, { fd: Int32 =>
+                            return host.openImageFromFd(fd, decodeCap, dstIsP3, { inCs: String, isLin: Bool =>
+                                frameParams.inputColorSpace = inCs
+                                frameParams.inputCctfDecoding = !isLin
+                                return frameParams.toWireJson(true)
+                            })
+                        })) {
+                            case Some(r) => opened = r
+                            case None => ()
+                        }
+                    }
+                    if (!opened.ok) {
+                        failReason = "${item.title} 解码失败: ${opened.message}"
+                    } else {
+                        frameParams.inputColorSpace = opened.inputColorSpace
+                        frameParams.inputCctfDecoding = !opened.inputIsLinear
+                        if (frameParams.overscanActive) {
+                            frameParams.applyOverscanGateCrop(frameParams.overscanFormat, opened.width, opened.height)
+                        } else if (frameParams.cropPreset != "原比例") {
+                            frameParams.applyCropAspect(frameParams.cropPreset, opened.width, opened.height)
+                        }
+                        if (!opened.exifDate.isEmpty()) {
+                            frameParams.dateImprintText = FilmParams.formatExifDateToQuartz(opened.exifDate)
+                        }
+                        let (okSet, errSet) = host.setParams(frameParams.toWireJson(true))
+                        if (!okSet) {
+                            failReason = "${item.title} 参数失败: ${errSet}"
+                        } else {
+                            let midPct = ((Float64(i) + 0.5) / Float64(total)) * 100.0
+                            onProgress("整卷冲印 ${i + 1}/${total} · 81 波长显影 ${item.title}...", midPct)
+                            let (okExp, msgExp, _, _, _) = host.exportFullToPath(
+                                outPath, mime, frameParams.exportQuality, frameParams.outputColorSpace
+                            )
+                            if (okExp) {
+                                frameOk = true
+                                if (!isPng && frameParams.exportKeepExif) {
+                                    let stockName = match (StockCatalog.findFilm(frameParams.filmStock)) {
+                                        case Some(s) => s.displayName
+                                        case None => frameParams.filmStock
+                                    }
+                                    stampExportJpegExif(outPath, "SpektraLab Harmony - ${stockName}", "")
+                                }
+                            } else {
+                                failReason = if (exportCancelled.load()) {
+                                    "已取消整卷冲印（已完成 ${exportedPaths.size}/${total} 张）"
+                                } else {
+                                    "${item.title} 冲印失败: ${msgExp}"
+                                }
+                            }
+                        }
+                    }
+                }
+                if (frameOk) {
+                    exportedPaths.add(outPath)
+                } else {
+                    break
+                }
+            }
+            exportActive.store(false)
+            if (exportedPaths.size == total) {
+                onProgress("整卷 ${total} 张冲印完成 · 正在入库...", 100.0)
+                onDone(true, "整卷 ${total} 张冲印完成", exportedPaths.toArray())
+            } else if (exportedPaths.size > 0 && exportCancelled.load()) {
+                onDone(false, failReason, exportedPaths.toArray())
+            } else {
+                onDone(false, if (failReason.isEmpty()) { "整卷冲印失败" } else { failReason }, exportedPaths.toArray())
+            }
         }
     }
 

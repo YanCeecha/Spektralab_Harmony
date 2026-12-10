@@ -2,6 +2,7 @@ package ohos_app_cangjie_entry
 
 import kit.PerformanceAnalysisKit.Hilog
 import kit.AbilityKit.Want
+import kit.AbilityKit.WantValueType
 import kit.AbilityKit.UIAbility
 import kit.AbilityKit.LaunchParam
 import kit.AbilityKit.LaunchReason
@@ -18,7 +19,35 @@ class MainAbility <: UIAbility {
         registerSelf()
     }
 
-    private func handleIncomingWant(want: Want): Unit {
+    private func extractWantStringParam(want: Want, key: String): String {
+        match (want.parameters.get(key)) {
+            case Some(v) =>
+                match (v) {
+                    case WantValueType.StringValue(s) => return s
+                    case _ => return ""
+                }
+            case None => return ""
+        }
+    }
+
+    private func handleIncomingWant(want: Want, isContinuation: Bool): Unit {
+        if (isContinuation) {
+            Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Ability Continuation triggered: scheduling distributed darkroom restore"])
+            AppContextHolder.deliverQuickAction("continue_restore", "")
+            return
+        }
+        let spkAction = extractWantStringParam(want, "spk_action")
+        let spkFilm = extractWantStringParam(want, "spk_film")
+        if (!spkAction.isEmpty()) {
+            Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Quick Shortcut / Intent action=${spkAction} arg=${spkFilm}"])
+            AppContextHolder.deliverQuickAction(spkAction, spkFilm)
+        } else if (want.action == "spektralab.action.CAMERA") {
+            AppContextHolder.deliverQuickAction("camera", "")
+        } else if (want.action == "spektralab.action.PORTRA") {
+            AppContextHolder.deliverQuickAction("film", "kodak_portra_400")
+        } else if (want.action == "spektralab.action.IMPORT_RAW") {
+            AppContextHolder.deliverQuickAction("import_raw", "")
+        }
         let uri = want.uri
         if (!uri.isEmpty()) {
             Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Incoming photo URI from system: ${uri}"])
@@ -26,19 +55,37 @@ class MainAbility <: UIAbility {
         }
     }
 
+    public override func onBackground(): Unit {
+        // Automatically persist latest darkroom state to distributedfiles on background
+        // so HarmonyOS Ability Continuation (Phone <-> MatePad / PC) always has a fresh snapshot.
+        let (ok, info) = AppContextHolder.saveContinuationSnapshot(this.context)
+        if (ok) {
+            Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Auto-saved distributed darkroom snapshot on background: ${info}"])
+        }
+    }
+
     public override func onCreate(want: Want, launchParam: LaunchParam): Unit {
         AppContextHolder.setContext(this.context)
         Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["MainAbility onCreate: ${want.abilityName}"])
+        var isCont = false
         match (launchParam.launchReason) {
-            case LaunchReason.StartAbility => Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["START_ABILITY"])
+            case LaunchReason.StartAbility => Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["LaunchReason: START_ABILITY"])
+            case LaunchReason.Continuation =>
+                Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["LaunchReason: CONTINUATION"])
+                isCont = true
             case _ => ()
         }
-        handleIncomingWant(want)
+        handleIncomingWant(want, isCont)
     }
 
-    public override func onNewWant(want: Want, _: LaunchParam): Unit {
+    public override func onNewWant(want: Want, launchParam: LaunchParam): Unit {
         Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["MainAbility onNewWant action=${want.action}"])
-        handleIncomingWant(want)
+        var isCont = false
+        match (launchParam.launchReason) {
+            case LaunchReason.Continuation => isCont = true
+            case _ => ()
+        }
+        handleIncomingWant(want, isCont)
     }
 
     public override func onWindowStageCreate(windowStage: WindowStage): Unit {

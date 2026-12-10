@@ -1,5 +1,9 @@
 package ohos_app_cangjie_entry.core
 
+import std.collection.ArrayList
+import std.collection.HashSet
+import ohos_app_cangjie_entry.ffi.scanBundledProfiles
+
 public struct StockOption {
     public let id: String
     public let displayName: String
@@ -54,8 +58,11 @@ public struct FormatOption {
 }
 
 public class StockCatalog {
-    // Curated selection of upstream SpektraLab measured film profiles (from engine/resources & engine/resources_product)
-    public static func getFilmStocks(): Array<StockOption> {
+    private static var cachedFilms: Option<Array<StockOption>> = None
+    private static var cachedPrints: Option<Array<PrintOption>> = None
+
+    // Curated 34 hero stocks pinned at the top of the catalog with bespoke brand emulsion accents
+    private static func getCuratedFilmStocks(): Array<StockOption> {
         return [
             // Color Negative (C-41)
             StockOption("kodak_portra_400", "Kodak Portra 400", "彩负 C-41", false, false, "kodak_portra_endura", 0xE59A3C, "ISO 400"),
@@ -101,16 +108,123 @@ public class StockCatalog {
         ]
     }
 
-    public static func getPrintStocks(): Array<PrintOption> {
+    private static func getCuratedPrintStocks(): Array<PrintOption> {
         return [
             PrintOption("kodak_portra_endura", "Kodak Portra Endura", false),
             PrintOption("kodak_endura_premier", "Kodak Endura Premier", false),
             PrintOption("kodak_ektacolor_edge", "Kodak Ektacolor Edge", false),
+            PrintOption("kodak_supra_endura", "Kodak Supra Endura", false),
+            PrintOption("kodak_ultra_endura", "Kodak Ultra Endura", false),
             PrintOption("fujifilm_crystal_archive_typeii", "Fujifilm Crystal Archive II", false),
             PrintOption("kodak_2383", "Kodak Vision 2383 (Cine)", false),
             PrintOption("kodak_2393", "Kodak Vision 2393 (Cine)", false),
             PrintOption("ilford_multigrade_iv_rc", "Ilford Multigrade IV RC (B&W)", true)
         ]
+    }
+
+    private static func inferAccentColor(id: String, category: String, isSlide: Bool, isBw: Bool): UInt32 {
+        if (isBw) {
+            if (id.startsWith("ilford")) { return 0xCBD5E1 }
+            if (id.startsWith("fujifilm")) { return 0x94A3B8 }
+            return 0xA1A1AA
+        }
+        if (isSlide) {
+            if (id.startsWith("fujifilm")) { return 0xC084FC }
+            return 0x3B82F6
+        }
+        if (category == "电影卷 ECN-2") {
+            if (id.contains("cinestill")) { return 0xEF4444 }
+            if (id.startsWith("fujifilm")) { return 0x14B8A6 }
+            return 0x38BDF8
+        }
+        if (id.startsWith("fujifilm")) { return 0x2FA36B }
+        if (id.startsWith("agfa")) { return 0xF97316 }
+        if (id.startsWith("konica")) { return 0x6366F1 }
+        if (id.startsWith("lomo")) { return 0xEC4899 }
+        return 0xE59A3C
+    }
+
+    private static func inferIsoLabel(id: String, name: String, isSlide: Bool): String {
+        let lower = "${id} ${name}".toAsciiLower()
+        let knownIsos = ["3200", "1600", "1000", "800", "500", "400", "320", "250", "200", "160", "125", "100", "80", "64", "50", "25"]
+        for (iso in knownIsos) {
+            if (lower.contains(iso)) {
+                return if (isSlide) { "E-6 ${iso}" } else { "ISO ${iso}" }
+            }
+        }
+        return if (isSlide) { "SLIDE" } else { "PRO" }
+    }
+
+    // Dynamically scan all 130 bundled upstream measured film & paper profiles on startup
+    public static func loadFromResourcesDir(resourcesDir: String): Int64 {
+        let tsv = scanBundledProfiles(resourcesDir)
+        if (tsv.isEmpty()) {
+            return Int64(getCuratedFilmStocks().size + getCuratedPrintStocks().size)
+        }
+
+        let films = ArrayList<StockOption>()
+        let seenFilms = HashSet<String>()
+        for (c in getCuratedFilmStocks()) {
+            films.add(c)
+            seenFilms.add(c.id)
+        }
+
+        let prints = ArrayList<PrintOption>()
+        let seenPrints = HashSet<String>()
+        for (p in getCuratedPrintStocks()) {
+            prints.add(p)
+            seenPrints.add(p.id)
+        }
+
+        for (rawLine in tsv.split("\n")) {
+            let line = rawLine.trimAscii()
+            if (line.isEmpty()) {
+                continue
+            }
+            let parts = line.split("\t", 7)
+            if (parts.size < 7) {
+                continue
+            }
+            let kind = parts[0]
+            let id = parts[1]
+            let name = parts[2]
+            let cat = parts[3]
+            let isSlide = (parts[4] == "1")
+            let isBw = (parts[5] == "1")
+            let defPrint = parts[6]
+
+            if (kind == "print") {
+                if (!seenPrints.contains(id)) {
+                    prints.add(PrintOption(id, name, isBw))
+                    seenPrints.add(id)
+                }
+            } else {
+                if (!seenFilms.contains(id)) {
+                    let color = inferAccentColor(id, cat, isSlide, isBw)
+                    let iso = inferIsoLabel(id, name, isSlide)
+                    films.add(StockOption(id, name, cat, isSlide, isBw, defPrint, color, iso))
+                    seenFilms.add(id)
+                }
+            }
+        }
+
+        cachedFilms = Some(films.toArray())
+        cachedPrints = Some(prints.toArray())
+        return Int64(films.size + prints.size)
+    }
+
+    public static func getFilmStocks(): Array<StockOption> {
+        match (cachedFilms) {
+            case Some(arr) => return arr
+            case None => return getCuratedFilmStocks()
+        }
+    }
+
+    public static func getPrintStocks(): Array<PrintOption> {
+        match (cachedPrints) {
+            case Some(arr) => return arr
+            case None => return getCuratedPrintStocks()
+        }
     }
 
     public static func getFormatOptions(): Array<FormatOption> {
@@ -124,7 +238,48 @@ public class StockCatalog {
     }
 
     public static func getCategories(): Array<String> {
-        return ["全部", "彩负 C-41", "电影卷 ECN-2", "反转片 E-6", "黑白 B&W"]
+        return ["全部", "★ 收藏", "彩负 C-41", "电影卷 ECN-2", "反转片 E-6", "黑白 B&W"]
+    }
+
+    public static func filterFilms(
+        category: String,
+        query: String,
+        favorites: Array<String>
+    ): Array<StockOption> {
+        let favSet = HashSet<String>()
+        for (f in favorites) {
+            if (!f.isEmpty()) {
+                favSet.add(f)
+            }
+        }
+        let q = query.trimAscii().toAsciiLower()
+        let favMatches = ArrayList<StockOption>()
+        let otherMatches = ArrayList<StockOption>()
+
+        for (s in getFilmStocks()) {
+            let isFav = favSet.contains(s.id)
+            if (category == "★ 收藏" && !isFav) {
+                continue
+            } else if (category != "全部" && category != "★ 收藏" && s.category != category) {
+                continue
+            }
+            if (!q.isEmpty()) {
+                let hay = "${s.displayName} ${s.id} ${s.isoLabel} ${s.category}".toAsciiLower()
+                if (!hay.contains(q)) {
+                    continue
+                }
+            }
+            if (isFav) {
+                favMatches.add(s)
+            } else {
+                otherMatches.add(s)
+            }
+        }
+
+        let merged = ArrayList<StockOption>()
+        for (x in favMatches) { merged.add(x) }
+        for (x in otherMatches) { merged.add(x) }
+        return merged.toArray()
     }
 
     public static func findFilm(id: String): Option<StockOption> {
@@ -141,5 +296,32 @@ public class StockCatalog {
             case Some(s) => return s.isSlide
             case None => return false
         }
+    }
+
+    // Map any of the 121 measured film stocks to its calibrated real-time filmstrip preview bucket (1..8)
+    public static func thumbStyleForStock(stock: StockOption): Int32 {
+        if (stock.isBw) {
+            return 6
+        }
+        let id = stock.id
+        if (id.contains("kodachrome")) {
+            return 7
+        }
+        if (stock.isSlide) {
+            return 5
+        }
+        if (id.contains("800t") || id.contains("500t") || id.contains("cinestill") || id.contains("tungsten")) {
+            return 3
+        }
+        if (stock.category == "电影卷 ECN-2" || id.contains("vision3") || id.contains("eterna")) {
+            return 8
+        }
+        if (id.startsWith("fujifilm")) {
+            return 4
+        }
+        if (id.contains("gold") || id.contains("ektar") || id.contains("ultramax") || id.contains("colorplus") || id.contains("agfa")) {
+            return 2
+        }
+        return 1
     }
 }

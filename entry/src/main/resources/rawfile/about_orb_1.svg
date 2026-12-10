@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <radialGradient id="halo1" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F5B82E" stop-opacity="0.45"/>
+      <stop offset="55%" stop-color="#E59A3C" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#E59A3C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="body1" cx="36%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#FFF4D6"/>
+      <stop offset="28%" stop-color="#F7C259"/>
+      <stop offset="68%" stop-color="#D97724"/>
+      <stop offset="100%" stop-color="#7C2D12"/>
+    </radialGradient>
+    <linearGradient id="aurora1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#FB7185" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.7"/>
+    </linearGradient>
+    <linearGradient id="ring1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.1"/>
+      <stop offset="45%" stop-color="#FDE68A" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#FB7185" stop-opacity="0.15"/>
+    </linearGradient>
+    <radialGradient id="blush1" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF5E8E" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#FF5E8E" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip1"><circle cx="120" cy="116" r="64"/></clipPath>
+  </defs>
+  <!-- Ambient Glow & Ground Shadow -->
+  <circle cx="120" cy="116" r="108" fill="url(#halo1)"/>
+  <ellipse cx="120" cy="202" rx="44" ry="8" fill="#000000" opacity="0.42"/>
+  <!-- Back Orbital Ribbon -->
+  <ellipse cx="120" cy="120" rx="92" ry="30" fill="none" stroke="url(#ring1)" stroke-width="2.5" transform="rotate(-18 120 120)" opacity="0.55"/>
+  <!-- Main Crystal Glass Sphere -->
+  <circle cx="120" cy="116" r="64" fill="url(#body1)"/>
+  <!-- Swirling Spectral Aurora Inside Glass -->
+  <g clip-path="url(#clip1)">
+    <path d="M40,148 Q95,95 145,134 T210,104 L210,195 L40,195 Z" fill="url(#aurora1)" opacity="0.52"/>
+    <path d="M52,162 Q115,126 178,158 L190,190 L52,190 Z" fill="#FDE68A" opacity="0.28"/>
+    <ellipse cx="96" cy="78" rx="34" ry="18" fill="#FFFFFF" opacity="0.42" transform="rotate(-24 96 78)"/>
+    <circle cx="78" cy="96" r="6" fill="#FFFFFF" opacity="0.5"/>
+  </g>
+  <!-- Rim Light -->
+  <circle cx="120" cy="116" r="63" fill="none" stroke="#FFFBEB" stroke-width="2" opacity="0.45"/>
+  <!-- Soft Airbrushed Kawaii Blush -->
+  <circle cx="91" cy="128" r="13" fill="url(#blush1)"/>
+  <circle cx="149" cy="128" r="13" fill="url(#blush1)"/>
+  <!-- Happy Smiling Kawaii Eyes (Curved Arcs) -->
+  <path d="M92,115 Q101,103 110,115" fill="none" stroke="#2A1408" stroke-width="4.8" stroke-linecap="round"/>
+  <path d="M130,115 Q139,103 148,115" fill="none" stroke="#2A1408" stroke-width="4.8" stroke-linecap="round"/>
+  <!-- Cute Small W-Smile -->
+  <path d="M113,125 Q120,132 127,125" fill="none" stroke="#2A1408" stroke-width="3.4" stroke-linecap="round"/>
+  <!-- Front Sweeping Light Arc + Prism Sparkles -->
+  <path d="M36,144 Q120,174 204,92" fill="none" stroke="url(#ring1)" stroke-width="3" stroke-linecap="round"/>
+  <path d="M188,62 L191,71 L200,74 L191,77 L188,86 L185,77 L176,74 L185,71 Z" fill="#FDE68A"/>
+  <path d="M52,72 L54,78 L60,80 L54,82 L52,88 L50,82 L44,80 L50,78 Z" fill="#38BDF8" opacity="0.9"/>
+  <circle cx="196" cy="150" r="4.5" fill="#FB7185"/>
+</svg>

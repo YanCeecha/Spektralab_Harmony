@@ -112,6 +112,7 @@ public class DarkroomStore {
     private static const PREF_NAME: String = "spektralab_darkroom_prefs"
     private static const KEY_LAST_PARAMS: String = "last_params_v2"
     private static const KEY_CUSTOM_RECIPES: String = "custom_recipes_v2"
+    private static const KEY_FAVORITE_FILMS: String = "favorite_films_v2"
 
     public static func getBuiltInRecipes(): Array<FilmRecipe> {
         let r1 = FilmParams()
@@ -246,6 +247,49 @@ public class DarkroomStore {
             }
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["loadCustomRecipesLocal failed: ${e.message}"])
+        }
+        return result.toArray()
+    }
+
+    public static func saveFavoriteFilms(ctx: UIAbilityContext, favIds: Array<String>): Unit {
+        try {
+            var encoded = ""
+            for (id in favIds) {
+                if (id.isEmpty()) {
+                    continue
+                }
+                if (!encoded.isEmpty()) {
+                    encoded += "\n"
+                }
+                encoded += id
+            }
+            let prefs = Preferences.getPreferences(ctx, PREF_NAME)
+            prefs.put(KEY_FAVORITE_FILMS, PreferencesValueType.StringData(encoded))
+            prefs.flush()
+        } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["saveFavoriteFilms failed: ${e.message}"])
+        }
+    }
+
+    public static func loadFavoriteFilms(ctx: UIAbilityContext): Array<String> {
+        let result = ArrayList<String>()
+        try {
+            let prefs = Preferences.getPreferences(ctx, PREF_NAME)
+            let raw = prefs.get(KEY_FAVORITE_FILMS, PreferencesValueType.StringData(""))
+            match (raw) {
+                case PreferencesValueType.StringData(s) =>
+                    if (!s.isEmpty()) {
+                        for (line in s.split("\n")) {
+                            let trimmed = line.trimAscii()
+                            if (!trimmed.isEmpty()) {
+                                result.add(trimmed)
+                            }
+                        }
+                    }
+                case _ => ()
+            }
+        } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["loadFavoriteFilms failed: ${e.message}"])
         }
         return result.toArray()
     }

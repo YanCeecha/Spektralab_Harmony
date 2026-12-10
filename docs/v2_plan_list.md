@@ -1,6 +1,6 @@
 # SpektraLab Harmony 2.0 Plan List（从 MVP 到真实可用的鸿蒙仓颉暗房）
 
-> **当前基线（V2.0 实机联调通过，commit `3fd0b84`）**：已完成 100% 纯仓颉 V2.0 沉浸式暗房核心交付，并在 **Huawei nova 14 Pro（`Maleoon 920C`, Vulkan 1.3.309, `maxStorageBufferRange = 1024 MiB`, HarmonyOS NEXT API 26）** 完成全链路真机联调与实图导出验收（实测 12.6MP 照片交互渲染 **402–624 ms**，全分辨率导出 **3072 × 4096 / 4.74 MB** 成功写入系统相册顶部）。
+> **当前基线（V2.0 M1–M5 全阶段真机联调通过，已推基线 `d4e1cb2` + M5 本地联调通过待提交）**：已完成 100% 纯仓颉 V2.0 沉浸式暗房五大里程碑核心交付，并在 **Huawei nova 14 Pro（`Maleoon 920C`, Vulkan 1.3.309, `maxStorageBufferRange = 1024 MiB`, HarmonyOS NEXT API 26）** 完成全阶段联合回归验收：12.6MP 实拍交互 **402–624 ms**、16-bit Bayer DNG 线性解码、端到端 Display P3 色彩管理、ShareKit 碰一碰递胶卷与 `.spkfilm` 装卷、纯仓颉双轨旁轴胶片相机实拍直出暗房、130 份实测配置动态搜索收藏、实时 `spk_progress` 进度浮层、**6,144,316 字节 16-bit 无损 TIFF 归档**、**2 帧整卷批量相册入库**及 Vulkan 自检 **158.94 ms**（完整联调报告见 [v2_integration_report.md](v2_integration_report.md)）。
 >
 > **V2.0 核心目标**：作为真正的大版本，从“内置示例图 MVP”跃迁为**旗舰级鸿蒙原生专业物理暗房**，围绕五大支柱推进：**① 深度融入鸿蒙生态 ② 仓颉沉浸式 UI 与流畅动效 ③ 真实场景可用性 ④ 专业光学与色彩真实性 ⑤ 鸿蒙独有的跨端/AI/交互原生创新（Android / iOS 所没有的差异化杀手锏）**。
 
@@ -40,7 +40,7 @@
   - 5 个控制面板子菜单升级为**连续滑动琥珀胶囊 + 底部高亮滑条**（`240ms FastOutSlowIn`）与 **`Swiper` 横向滑动切换**（`260ms FastOutSlowIn`），支持点按与左右手势双向同步；
   - 画布变换启用 `animationStart(AnimateParam)`，顶部悬浮胶囊 Toast 2.4 秒自动消失。
 - [x] **胶片品牌色带识别卡**：34 款经典胶片卡片升级为左置品牌乳剂色带（Kodak 金黄/琥珀、Fuji 翠绿、CineStill 霓虹红、Ektachrome 反转蓝、黑白银灰）+ `ISO` 徽标与工艺标签。
-- [ ] **后台实时胶片缩略图预览条（Filmstrip Preview）**：后台低分辨率（~240px）异步生成当前导入照片在热门胶片下的实时缩略图预览条。
+- [x] **后台实时胶片缩略图预览条（Filmstrip Preview）**：基于内置实景基准图（`filmstrip_hero.jpg`）后台毫秒级生成 8 大乳剂色系缩略图，直接嵌入全部 121 款胶片暗盒卡片顶部（已在 nova 14 Pro 真机验证）。
 - [x] **RGB 分通道直方图模式**：`libspk_ohos_io.so` 单遍计算 Luma + R/G/B 64-bin 直方图，点击画布左下角直方图循环切换「LUMA 亮度 / RGB 三通道叠加 / 隐藏」（已在 nova 14 Pro 实机截图验收）。
 
 ---
@@ -56,7 +56,7 @@
   - 接入无锁跨线程 `spk_cancel(session, NULL)`，新交互立即在 Vulkan 节点边界打断旧渲染，等待环严格按序列号同步不再提前消失；
   - 切换相纸优先走 `spk_preview_stock_lut`（`LUT ⚡`），印相参数复用负片走 `spk_reprint`；
   - 全面兼容 E-6 反转片直扫（自动关闭扫描仪白/黑场校正）、Overscan 齿孔边框导出（自动关闭 `striped` 与片门比例自适配）及自定义配方套用。
-- [ ] **真实大像素照片全场景压测与导出进度取消**：补齐 48MP/50MP HEIF 连续压测以及导出 `full` 档位时的 `spk_progress` 进度条与 `spk_cancel` 中途取消按钮。
+- [x] **导出 `full` 档实时进度条与中途取消**：全分辨率单张导出、16-bit 无损归档导出与整卷批量冲印均接入上游 `spk_progress` 实时阶段/百分比进度浮层与一键 `spk_cancel` 中途取消（已在 nova 14 Pro 真机抓拍 `60% · 底片扫描仪与广色域映射...` 进度卡片验证）。
 
 ### 3.2 构图裁剪与几何校正 `[P0]`
 - [x] **无损几何暗房面板（Geometry & Crop）**：已完整对接上游 `geometry_crop_x/y/w/h`、`geometry_rotation_deg`（-25°~+25° 水平拉直）、`geometry_quarter_turns`（90° 旋转，旋转前原图坐标系对齐片门比例）、`geometry_flip_h`（水平镜像）。
@@ -67,7 +67,7 @@
   - 30 步环形历史栈 `HistoryStack`，顶栏一键「撤销 / 重做」；
   - 基于纯仓颉 `ohos.data.preferences` 自动保存上次暗房参数与自定义配方，重开无缝恢复。
 - [x] **暗房配方系统（Recipes / Presets）**：内置 6 套大师胶片配方（Portra 黄金时刻、霓虹赛博 800T、富士反转风光、街头硬派红滤镜、日系过曝清新、XPAN 电影宽幅）+ 一键「+ 保存配方」存入本地及分布式库。
-- [x] **一卷多图工作台（Film Roll）**：支持「批量入卷（最多 9 张）」、卷轴底片独立参数切换与「同步配方至整卷」；后续补齐整卷后台批量导出。
+- [x] **一卷多图工作台（Film Roll）与整卷批量导出**：支持「批量入卷（最多 9 张）」、卷轴底片独立参数切换、「同步配方至整卷」以及「整卷导出」（按各帧独立参数后台逐帧全分辨率冲印并经单次系统相册授权批量落盘，全程支持实时进度与中途取消）。
 
 ---
 
@@ -91,10 +91,10 @@
 - [x] **真实胶片片边齿孔、暗房漏光与 90 年代石英日期后背（Overscan & Date Imprint）**：
   - 已在 `libspk_ohos_io.so` 自动映射系统 `/system/fonts/HarmonyOS_Sans.ttf` 为 `SPEKTRALAB_FONT_DIR`；
   - 构图页完整开放 90 年代石英日期后背（自动读取照片 EXIF 日期物理曝光至胶片红层，已在 nova 14 Pro 实机渲染出橙红发光 `'26 12 07`！）、`135 / 135_xpan / 135_sprocket / 135_half / 120` 齿孔边框与物理漏光（`spk_leak_frame.comp`）。
-- [ ] **完整 130 份实测胶片目录检索**：开放动态扫描全部 130 份已内置配置并支持搜索与收藏置顶。
+- [x] **完整 130 份实测胶片目录动态检索与星标收藏**：`spk_ohos_scan_profiles` 启动自动扫描全部 130 份实测配置（121 款胶片 + 9 款相纸，含 `derived_from` 继承解析），胶片页支持实时关键词搜索、`★ 收藏` 分类与持久化收藏置顶（已在 nova 14 Pro 真机验证 `121/121` 与 `1/121` 星标筛选）。
 
 ### 4.4 进阶图形与高动态输出 `[P2]`
-- [ ] **16-bit 无损 TIFF / PNG 与 HDR Vivid 探索**：结合上游 `spk_session_hdr_curve` 与鸿蒙 HDR 能力，支持导出 16-bit 归档文件及探索 HDR 高光增益渲染。
+- [x] **真 16-bit 无损 RGB TIFF 归档导出**：新增 `spk_ohos_pack_rgba16_to_tiff_path` 直接从引擎 `rgba16` 写出未压缩 16-bit/通道 Baseline TIFF（完整保留 65535 级物理色阶与 `Display P3 / sRGB` 色彩描述及 `Software` 签名），经 `@ohos.file.picker.DocumentViewPicker.save` 零权限保存至「文件管理」（已在 nova 14 Pro 真机验证导出 `6,144,316` 字节 `1280×800` 16-bit TIFF 至 `Download`）。
 - [ ] **`XComponent` + `VK_OHOS_surface` 零拷贝呈现评估**：当高分辨率连续拖动对 `rgba16 -> PixelMap` 拷贝带宽提出更高要求时，升级为 Vulkan 直绘 `OHNativeWindow`，进一步降低延迟与内存峰值。
 
 ---
@@ -143,7 +143,7 @@
 | **2.0-M2** | **实用暗房工作流** | **核心已完成**（余缩略图预览条 & 实况窗批量导出） | 构图裁剪与拉直（含 XPAN 宽幅）、30 步 Undo/Redo 与 `Preferences` 持久化、6 套大师配方 + 自定义配方、RGB 三通道直方图、线性马达触感、一卷多图工作台（9 张入卷/整卷同步配方） | 裁剪+套用配方+撤销重做+整卷同步真机稳定运行，零崩溃与 OOM |
 | **2.0-M3** | **真实 RAW、广色域与 AI 局部物理加减光** | **核心已真机验收**（nova 14 Pro 已通过 LibRaw 0.22.2 16-bit 线性 DNG 解码 + `DocumentViewPicker` + 端到端 Display P3 渲染/切换 + RFC-023 `Scene Latitude` 验收；余局部物理加减光） | 交叉编译 LibRaw 0.22.2（支持华为专业模式 DNG 及主流相机 RAW）、Display P3 端到端色彩管理、`Scene Latitude` 宽容度映射、**端侧 AI 语义分割 × 物理局部加减光** | 已于 nova 14 Pro 真机验收 16-bit Bayer DNG 导入、`ProPhoto RGB (线性 16-bit) → Display P3 (广色域 ICC)` 渲染、Bradford 分屏对比及 `P3 ↔ sRGB` 实时切换 |
 | **2.0-M4** | **鸿蒙全场景生态独创体验** | **核心已真机验收**（nova 14 Pro 已验收 `ShareKit` 碰一碰递胶卷 + `.spkfilm` 自动装卷 + 纯仓颉双轨旁轴胶片相机/XMAGE 直拍直出 + `distributed_kv_store` 跨端配方 + `ohos.sensor` 物理测光表；余跨端流转接续实测、小艺意图与桌面卡片） | **「碰一碰」传胶卷配方（`ShareKit`）**、**跨端分布式接续（手机->平板/PC）与 `distributed_kv_store` 配方同步**、**纯仓颉原生双轨胶片相机（`CameraKit` + NDK 零拷贝接收器 + `cameraPicker` + `sensor`）**、小艺意图（`IntentsKit`）与桌面胶卷盒卡片 | 已于 nova 14 Pro 真机验收 ShareKit 递胶卷卡片与 `.spkfilm` 装卷、旁轴相机实时 `CineStill 800T` 取景与快门直出 81 波长 Vulkan 暗房、XMAGE 免权限直拍通道 |
-| **2.0-M5** | **完整光学暗房与大师外设** | **核心光学已完成**（余 130 份全目录检索、M-Pencil & 16-bit 归档） | 真实 135/120 胶片齿孔片边（`HarmonyOS_Sans.ttf`）与自动 EXIF 石英日期后背、黑白物理 Wratten 滤镜 & 黑柔扩散滤镜、暗房漏光、130 份全量胶片搜索与收藏、**MatePad M-Pencil 压感物理遮光笔（`Penkit`）**、16-bit 归档导出 | 已实机导出带 `'26 12 06` EXIF 红层日期印记的真图并渲染 135 齿孔片基；后续补齐手写笔压感与 16-bit 归档 |
+| **2.0-M5** | **完整光学暗房与大师归档** | **核心已真机验收**（nova 14 Pro 已验收 130 份全量胶片动态检索/收藏 + `spk_progress` 实时导出进度与 `spk_cancel` 取消 + 真 16-bit 无损 TIFF 归档导出 + 整卷批量导出 + 齿孔/日期后背/光学滤镜/漏光；余平板 M-Pencil 外设压感） | 真实 135/120 胶片齿孔片边（`HarmonyOS_Sans.ttf`）与自动 EXIF 石英日期后背、黑白物理 Wratten 滤镜 & 黑柔扩散滤镜、暗房漏光、**130 份全量实测配置动态扫描与搜索收藏**、**导出进度条与中途取消**、**真 16-bit 无损 RGB TIFF 归档导出**、**整卷批量导出** | 已于 nova 14 Pro 真机验收 `121/121` 全目录检索与 `★ 收藏`、`60%` 实时导出进度浮层及 `6,144,316` 字节 16-bit 无损 TIFF 归档落盘 |
 
 ---
 

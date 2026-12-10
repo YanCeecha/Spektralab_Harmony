@@ -1,0 +1,50 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "spk_rangefinder_camera",
+      "label": "$string:shortcut_camera_label",
+      "icon": "$media:startIcon",
+      "wants": [
+        {
+          "bundleName": "com.spektralab.harmony",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "spk_action": "camera"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "spk_portra_darkroom",
+      "label": "$string:shortcut_portra_label",
+      "icon": "$media:startIcon",
+      "wants": [
+        {
+          "bundleName": "com.spektralab.harmony",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "spk_action": "film",
+            "spk_film": "kodak_portra_400"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "spk_import_raw",
+      "label": "$string:shortcut_raw_label",
+      "icon": "$media:startIcon",
+      "wants": [
+        {
+          "bundleName": "com.spektralab.harmony",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "spk_action": "import_raw"
+          }
+        }
+      ]
+    }
+  ]
+}

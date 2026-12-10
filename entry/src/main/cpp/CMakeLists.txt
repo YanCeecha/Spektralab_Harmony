@@ -113,6 +113,7 @@ target_include_directories(spk_ohos_io
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE
         "${UPSTREAM_ENGINE}/include"
+        "${UPSTREAM_ENGINE}/third_party/stb"
         "${CMAKE_SYSROOT}/usr/include"
 )
 target_link_libraries(spk_ohos_io

@@ -10,8 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +36,9 @@
 #ifdef SPK_OHOS_HAS_LIBRAW
 #include <libraw/libraw.h>
 #endif
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include <stb_truetype.h>
 
 namespace {
 
@@ -2166,6 +2171,1136 @@ void spk_ohos_cam_stop(void) {
         st.latest_h = 0;
     }
     st.frame_seq.store(0);
+}
+
+} // extern "C"
+
+namespace {
+
+std::string json_extract_string_after(const std::string& text, size_t start_pos, const char* key) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t pos = text.find(needle, start_pos);
+    if (pos == std::string::npos) return "";
+    pos = text.find(':', pos + needle.size());
+    if (pos == std::string::npos) return "";
+    ++pos;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= text.size() || text[pos] != '"') {
+        return ""; // null or non-string
+    }
+    ++pos;
+    std::string out;
+    while (pos < text.size()) {
+        char c = text[pos++];
+        if (c == '\\' && pos < text.size()) {
+            char esc = text[pos++];
+            if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
+            else if (esc == 'n') out.push_back(' ');
+            else if (esc == 't') out.push_back(' ');
+            else out.push_back(esc);
+        } else if (c == '"') {
+            break;
+        } else if (c != '\t' && c != '\r' && c != '\n') {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+struct ScannedProfileRaw {
+    std::string id;
+    std::string derived_from;
+    std::string name;
+    std::string type;
+    std::string stage;
+    std::string use;
+    std::string channel_model;
+    std::string target_print;
+};
+
+bool write_all_fd(int fd, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = write(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += n;
+        rem -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void put_u16_le(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void put_u32_le(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void put_ifd_entry(std::vector<uint8_t>& buf, uint16_t tag, uint16_t type, uint32_t count, uint32_t val_or_off) {
+    put_u16_le(buf, tag);
+    put_u16_le(buf, type);
+    put_u32_le(buf, count);
+    put_u32_le(buf, val_or_off);
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t spk_ohos_scan_profiles(
+    const char* resources_dir,
+    char* out_tsv,
+    uint32_t out_cap
+) {
+    if (!resources_dir || !*resources_dir || !out_tsv || out_cap < 16) {
+        return -1;
+    }
+    out_tsv[0] = '\0';
+
+    std::string prof_dir = std::string(resources_dir) + "/profiles";
+    DIR* dir = opendir(prof_dir.c_str());
+    if (!dir) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                     "spk_ohos_scan_profiles: cannot open %{public}s", prof_dir.c_str());
+        return -2;
+    }
+
+    std::map<std::string, ScannedProfileRaw> raw_map;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string fname = ent->d_name;
+        if (fname.size() <= 5 || fname.substr(fname.size() - 5) != ".json") {
+            continue;
+        }
+        std::string id = fname.substr(0, fname.size() - 5);
+        std::string full_path = prof_dir + "/" + fname;
+        int fd = open(full_path.c_str(), O_RDONLY);
+        if (fd < 0) continue;
+
+        // Metadata/info block lives near the top (or within first 64KB) of each profile JSON.
+        // Read the file into string (profiles are ~5-80KB each).
+        struct stat st{};
+        size_t fsize = 0;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            fsize = std::min<size_t>(static_cast<size_t>(st.st_size), 512u * 1024u);
+        }
+        std::string content;
+        if (fsize > 0) {
+            content.resize(fsize);
+            size_t total_read = 0;
+            while (total_read < fsize) {
+                ssize_t n = read(fd, &content[total_read], fsize - total_read);
+                if (n <= 0) break;
+                total_read += static_cast<size_t>(n);
+            }
+            content.resize(total_read);
+        }
+        close(fd);
+        if (content.empty()) continue;
+
+        ScannedProfileRaw p;
+        p.id = id;
+        p.derived_from = json_extract_string_after(content, 0, "derived_from");
+        size_t info_pos = content.find("\"info\"");
+        size_t search_from = (info_pos != std::string::npos) ? info_pos : 0;
+        p.name = json_extract_string_after(content, search_from, "name");
+        p.type = json_extract_string_after(content, search_from, "type");
+        p.stage = json_extract_string_after(content, search_from, "stage");
+        p.use = json_extract_string_after(content, search_from, "use");
+        p.channel_model = json_extract_string_after(content, search_from, "channel_model");
+        p.target_print = json_extract_string_after(content, search_from, "target_print");
+        if (p.name.empty()) p.name = id;
+        raw_map[id] = std::move(p);
+    }
+    closedir(dir);
+
+    std::string tsv;
+    tsv.reserve(16384);
+    int32_t count = 0;
+
+    for (const auto& kv : raw_map) {
+        const auto& p = kv.second;
+        const ScannedProfileRaw* base = nullptr;
+        if (!p.derived_from.empty()) {
+            auto it = raw_map.find(p.derived_from);
+            if (it != raw_map.end()) base = &it->second;
+        }
+        std::string stage = !p.stage.empty() ? p.stage : (base ? base->stage : "filming");
+        std::string type = !p.type.empty() ? p.type : (base ? base->type : "negative");
+        std::string use = !p.use.empty() ? p.use : (base ? base->use : "still");
+        std::string cm = !p.channel_model.empty() ? p.channel_model : (base ? base->channel_model : "color");
+        std::string target_print = !p.target_print.empty() ? p.target_print : (base ? base->target_print : "");
+
+        const bool is_print = (stage == "printing");
+        const bool is_bw = (cm == "bw");
+        const bool is_slide = (!is_print && type == "positive");
+
+        std::string cat;
+        if (is_print) {
+            cat = is_bw ? "bw_paper" : "color_paper";
+        } else if (is_bw) {
+            cat = "黑白 B&W";
+        } else if (is_slide) {
+            cat = "反转片 E-6";
+        } else if (use == "cine" || p.id.find("cinestill") != std::string::npos || p.id.find("vision3") != std::string::npos) {
+            cat = "电影卷 ECN-2";
+        } else {
+            cat = "彩负 C-41";
+        }
+
+        if (target_print.empty() && !is_print) {
+            if (is_bw) target_print = "ilford_multigrade_iv_rc";
+            else if (cat == "电影卷 ECN-2") target_print = "kodak_2383";
+            else if (p.id.find("fujifilm") != std::string::npos) target_print = "fujifilm_crystal_archive_typeii";
+            else target_print = "kodak_portra_endura";
+        }
+
+        std::string line = (is_print ? "print" : "film");
+        line += '\t' + p.id + '\t' + p.name + '\t' + cat + '\t'
+             + (is_slide ? "1" : "0") + '\t' + (is_bw ? "1" : "0") + '\t' + target_print + '\n';
+        if (tsv.size() + line.size() + 1 >= out_cap) {
+            break;
+        }
+        tsv += line;
+        ++count;
+    }
+
+    std::memcpy(out_tsv, tsv.data(), tsv.size());
+    out_tsv[tsv.size()] = '\0';
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "spk_ohos_scan_profiles: scanned %{public}d profiles from %{public}s", count, prof_dir.c_str());
+    return count;
+}
+
+int32_t spk_ohos_pack_rgba16_to_tiff_path(
+    const uint16_t* rgba16,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride_px,
+    const char* out_path,
+    const char* software_tag,
+    const char* output_color_space,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (!rgba16 || width == 0 || height == 0 || !out_path || !*out_path) {
+        write_err(err_buf, err_cap, "invalid 16-bit TIFF arguments");
+        return -1;
+    }
+    const uint32_t stride_px = (row_stride_px >= width) ? row_stride_px : width;
+    const uint64_t strip_bytes_u64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 6ull;
+    if (strip_bytes_u64 > 0xFFFFFFFFull - 4096ull) {
+        write_err(err_buf, err_cap, "image exceeds 32-bit TIFF size limit");
+        return -2;
+    }
+    const uint32_t strip_bytes = static_cast<uint32_t>(strip_bytes_u64);
+
+    std::string sw = (software_tag && *software_tag) ? software_tag : "SpektraLab Harmony 2.0 (16-bit TIFF)";
+    std::string cs = (output_color_space && *output_color_space) ? output_color_space : "Display P3";
+    std::string desc = "SpektraLab 81-nm Spectral Film Darkroom | 16-bit RGB | ColorSpace=" + cs;
+
+    // Header layout:
+    //   0..7:    TIFF Header ("II", 42, ifd_offset=8)
+    //   8..:     IFD (2 + 13*12 + 4 = 162 bytes) -> ends at offset 170
+    //   170..:   Extra tag payloads (BitsPerSample 6B, XRes 8B, YRes 8B, desc, sw) padded to 4B
+    //   data_off: Raw 16-bit little-endian RGB pixels (width * height * 3 * uint16_t)
+    constexpr uint16_t kNumEntries = 13;
+    const uint32_t ifd_off = 8;
+    const uint32_t extra_start = ifd_off + 2 + kNumEntries * 12 + 4; // 166
+
+    const uint32_t bps_off = extra_start;
+    const uint32_t xres_off = bps_off + 6;
+    const uint32_t yres_off = xres_off + 8;
+    const uint32_t desc_off = yres_off + 8;
+    const uint32_t desc_len = static_cast<uint32_t>(desc.size() + 1);
+    const uint32_t sw_off = desc_off + desc_len;
+    const uint32_t sw_len = static_cast<uint32_t>(sw.size() + 1);
+    uint32_t data_off = sw_off + sw_len;
+    if (data_off % 4u != 0u) data_off += (4u - (data_off % 4u));
+
+    std::vector<uint8_t> hdr;
+    hdr.reserve(data_off);
+    // TIFF Little-Endian Header
+    hdr.push_back('I');
+    hdr.push_back('I');
+    put_u16_le(hdr, 42);
+    put_u32_le(hdr, ifd_off);
+
+    // IFD entries MUST be sorted strictly by ascending tag ID
+    put_u16_le(hdr, kNumEntries);
+    put_ifd_entry(hdr, 256, 4, 1, width);              // ImageWidth (LONG)
+    put_ifd_entry(hdr, 257, 4, 1, height);             // ImageLength (LONG)
+    put_ifd_entry(hdr, 258, 3, 3, bps_off);            // BitsPerSample (SHORT[3] = 16,16,16)
+    put_ifd_entry(hdr, 259, 3, 1, 1);                  // Compression = None (lossless)
+    put_ifd_entry(hdr, 262, 3, 1, 2);                  // PhotometricInterpretation = RGB
+    put_ifd_entry(hdr, 270, 2, desc_len, desc_off);    // ImageDescription (ASCII)
+    put_ifd_entry(hdr, 273, 4, 1, data_off);           // StripOffsets (LONG)
+    put_ifd_entry(hdr, 277, 3, 1, 3);                  // SamplesPerPixel = 3 (RGB)
+    put_ifd_entry(hdr, 278, 4, 1, height);             // RowsPerStrip = height
+    put_ifd_entry(hdr, 279, 4, 1, strip_bytes);        // StripByteCounts
+    put_ifd_entry(hdr, 282, 5, 1, xres_off);           // XResolution = 300/1
+    put_ifd_entry(hdr, 283, 5, 1, yres_off);           // YResolution = 300/1
+    put_ifd_entry(hdr, 305, 2, sw_len, sw_off);        // Software (ASCII)
+    put_u32_le(hdr, 0);                                // Next IFD = 0
+
+    // Extra payloads
+    put_u16_le(hdr, 16);
+    put_u16_le(hdr, 16);
+    put_u16_le(hdr, 16);
+    put_u32_le(hdr, 300); put_u32_le(hdr, 1);          // XResolution
+    put_u32_le(hdr, 300); put_u32_le(hdr, 1);          // YResolution
+    hdr.insert(hdr.end(), desc.begin(), desc.end());
+    hdr.push_back(0);
+    hdr.insert(hdr.end(), sw.begin(), sw.end());
+    hdr.push_back(0);
+    while (hdr.size() < data_off) hdr.push_back(0);
+
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        write_err(err_buf, err_cap, "open(tiff out_path) failed");
+        return -3;
+    }
+
+    bool ok = write_all_fd(fd, hdr.data(), hdr.size());
+    std::vector<uint16_t> row_rgb(static_cast<size_t>(width) * 3u);
+    for (uint32_t y = 0; ok && y < height; ++y) {
+        const uint16_t* src_row = rgba16 + static_cast<size_t>(y) * stride_px * 4u;
+        for (uint32_t x = 0; x < width; ++x) {
+            row_rgb[3u * x + 0u] = src_row[4u * x + 0u];
+            row_rgb[3u * x + 1u] = src_row[4u * x + 1u];
+            row_rgb[3u * x + 2u] = src_row[4u * x + 2u];
+        }
+        ok = write_all_fd(fd, row_rgb.data(), row_rgb.size() * sizeof(uint16_t));
+    }
+    if (ok) {
+        fsync(fd);
+    }
+    close(fd);
+    if (!ok) {
+        write_err(err_buf, err_cap, "write 16-bit TIFF pixels failed");
+        return -4;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Exported 16-bit lossless TIFF %{public}ux%{public}u (%{public}u bytes) cs='%{public}s' -> %{public}s",
+                 width, height, data_off + strip_bytes, cs.c_str(), out_path);
+    return 0;
+}
+
+} // extern "C"
+
+namespace {
+
+struct TtfFontCache {
+    std::mutex mtx;
+    bool loaded = false;
+    bool ok = false;
+    std::vector<uint8_t> ttf_bytes;
+    stbtt_fontinfo info{};
+
+    bool ensure_loaded() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (loaded) return ok;
+        loaded = true;
+        const char* candidates[] = {
+            "/system/fonts/HarmonyOS_Sans.ttf",
+            "/system/fonts/HarmonyOS_Sans_Regular.ttf",
+            "/system/fonts/Roboto-Regular.ttf"
+        };
+        for (const char* path : candidates) {
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) continue;
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && st.st_size > 1024 && st.st_size < 32 * 1024 * 1024) {
+                ttf_bytes.resize(static_cast<size_t>(st.st_size));
+                size_t got = 0;
+                while (got < ttf_bytes.size()) {
+                    ssize_t n = read(fd, ttf_bytes.data() + got, ttf_bytes.size() - got);
+                    if (n <= 0) break;
+                    got += static_cast<size_t>(n);
+                }
+                close(fd);
+                if (got == ttf_bytes.size()) {
+                    int offset = stbtt_GetFontOffsetForIndex(ttf_bytes.data(), 0);
+                    if (offset >= 0 && stbtt_InitFont(&info, ttf_bytes.data(), offset)) {
+                        ok = true;
+                        return true;
+                    }
+                }
+            } else {
+                close(fd);
+            }
+        }
+        return false;
+    }
+};
+
+TtfFontCache& font_cache() {
+    static TtfFontCache fc;
+    return fc;
+}
+
+// Minimal UTF-8 decoder for ASCII + Latin/CJK HarmonyOS_Sans text rendering
+uint32_t next_utf8_cp(const char*& p) {
+    uint8_t c = static_cast<uint8_t>(*p);
+    if (c == 0) return 0;
+    if (c < 0x80) { ++p; return c; }
+    if ((c & 0xE0) == 0xC0 && p[1]) {
+        uint32_t cp = ((c & 0x1Fu) << 6) | (static_cast<uint8_t>(p[1]) & 0x3Fu);
+        p += 2;
+        return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+        uint32_t cp = ((c & 0x0Fu) << 12) | ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 6) | (static_cast<uint8_t>(p[2]) & 0x3Fu);
+        p += 3;
+        return cp;
+    }
+    if ((c & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+        uint32_t cp = ((c & 0x07u) << 18) | ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 12) |
+                      ((static_cast<uint8_t>(p[2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(p[3]) & 0x3Fu);
+        p += 4;
+        return cp;
+    }
+    ++p;
+    return '?';
+}
+
+float measure_text_width(const std::string& text, float px_height) {
+    auto& fc = font_cache();
+    if (!fc.ensure_loaded() || text.empty()) return 0.0f;
+    float scale = stbtt_ScaleForPixelHeight(&fc.info, px_height);
+    float width = 0.0f;
+    const char* p = text.c_str();
+    uint32_t prev = 0;
+    while (*p) {
+        uint32_t cp = next_utf8_cp(p);
+        if (prev != 0) {
+            width += static_cast<float>(stbtt_GetCodepointKernAdvance(&fc.info, static_cast<int>(prev), static_cast<int>(cp))) * scale;
+        }
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&fc.info, static_cast<int>(cp), &adv, &lsb);
+        width += static_cast<float>(adv) * scale;
+        prev = cp;
+    }
+    return width;
+}
+
+void draw_text_rgba8(
+    uint8_t* canvas,
+    uint32_t cw,
+    uint32_t ch,
+    float x0,
+    float baseline_y,
+    float px_height,
+    const std::string& text,
+    uint8_t tr,
+    uint8_t tg,
+    uint8_t tb,
+    float alpha_mul = 1.0f
+) {
+    auto& fc = font_cache();
+    if (!fc.ensure_loaded() || text.empty() || !canvas) return;
+    float scale = stbtt_ScaleForPixelHeight(&fc.info, px_height);
+    float x = x0;
+    const char* p = text.c_str();
+    uint32_t prev = 0;
+    while (*p) {
+        uint32_t cp = next_utf8_cp(p);
+        if (prev != 0) {
+            x += static_cast<float>(stbtt_GetCodepointKernAdvance(&fc.info, static_cast<int>(prev), static_cast<int>(cp))) * scale;
+        }
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&fc.info, static_cast<int>(cp), &adv, &lsb);
+        int gw = 0, gh = 0, xoff = 0, yoff = 0;
+        unsigned char* bmp = stbtt_GetCodepointBitmap(&fc.info, scale, scale, static_cast<int>(cp), &gw, &gh, &xoff, &yoff);
+        if (bmp && gw > 0 && gh > 0) {
+            int dx_base = static_cast<int>(std::lround(x)) + xoff;
+            int dy_base = static_cast<int>(std::lround(baseline_y)) + yoff;
+            for (int gy = 0; gy < gh; ++gy) {
+                int py = dy_base + gy;
+                if (py < 0 || py >= static_cast<int>(ch)) continue;
+                uint8_t* dst_row = canvas + static_cast<size_t>(py) * cw * 4u;
+                const unsigned char* src_row = bmp + static_cast<size_t>(gy) * gw;
+                for (int gx = 0; gx < gw; ++gx) {
+                    int px = dx_base + gx;
+                    if (px < 0 || px >= static_cast<int>(cw)) continue;
+                    float a = (static_cast<float>(src_row[gx]) / 255.0f) * alpha_mul;
+                    if (a <= 0.002f) continue;
+                    uint8_t* d = dst_row + static_cast<size_t>(px) * 4u;
+                    float inv = 1.0f - a;
+                    d[0] = static_cast<uint8_t>(std::clamp(tr * a + d[0] * inv, 0.0f, 255.0f));
+                    d[1] = static_cast<uint8_t>(std::clamp(tg * a + d[1] * inv, 0.0f, 255.0f));
+                    d[2] = static_cast<uint8_t>(std::clamp(tb * a + d[2] * inv, 0.0f, 255.0f));
+                    d[3] = 255u;
+                }
+            }
+            stbtt_FreeBitmap(bmp, nullptr);
+        }
+        x += static_cast<float>(adv) * scale;
+        prev = cp;
+    }
+}
+
+void fill_rect_rgba8(
+    uint8_t* canvas,
+    uint32_t cw,
+    uint32_t ch,
+    int x0,
+    int y0,
+    int rw,
+    int rh,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    int corner_r = 0
+) {
+    int x1 = std::min<int>(static_cast<int>(cw), x0 + rw);
+    int y1 = std::min<int>(static_cast<int>(ch), y0 + rh);
+    int sx0 = std::max<int>(0, x0);
+    int sy0 = std::max<int>(0, y0);
+    for (int y = sy0; y < y1; ++y) {
+        uint8_t* row = canvas + static_cast<size_t>(y) * cw * 4u;
+        for (int x = sx0; x < x1; ++x) {
+            if (corner_r > 0) {
+                int lx = x - x0;
+                int ly = y - y0;
+                int dx = 0, dy = 0;
+                if (lx < corner_r) dx = corner_r - lx;
+                else if (lx >= rw - corner_r) dx = lx - (rw - corner_r - 1);
+                if (ly < corner_r) dy = corner_r - ly;
+                else if (ly >= rh - corner_r) dy = ly - (rh - corner_r - 1);
+                if (dx > 0 && dy > 0 && (dx * dx + dy * dy > corner_r * corner_r)) {
+                    continue;
+                }
+            }
+            uint8_t* d = row + static_cast<size_t>(x) * 4u;
+            d[0] = r; d[1] = g; d[2] = b; d[3] = 255u;
+        }
+    }
+}
+
+bool decode_path_to_rgba8(
+    const char* path,
+    uint32_t max_long_edge,
+    std::vector<uint8_t>& out_rgba,
+    uint32_t& out_w,
+    uint32_t& out_h
+) {
+    out_rgba.clear();
+    out_w = 0;
+    out_h = 0;
+    if (!path || !*path) return false;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+
+    OH_ImageSourceNative* src = nullptr;
+    Image_ErrorCode rc = OH_ImageSourceNative_CreateFromFd(fd, &src);
+    close(fd);
+    if (rc != IMAGE_SUCCESS || !src) return false;
+
+    uint32_t orig_w = 0, orig_h = 0;
+    OH_ImageSource_Info* sinfo = nullptr;
+    if (OH_ImageSourceInfo_Create(&sinfo) == IMAGE_SUCCESS && sinfo) {
+        if (OH_ImageSourceNative_GetImageInfo(src, 0, sinfo) == IMAGE_SUCCESS) {
+            OH_ImageSourceInfo_GetWidth(sinfo, &orig_w);
+            OH_ImageSourceInfo_GetHeight(sinfo, &orig_h);
+        }
+        OH_ImageSourceInfo_Release(sinfo);
+    }
+
+    OH_DecodingOptions* opts = nullptr;
+    if (OH_DecodingOptions_Create(&opts) != IMAGE_SUCCESS || !opts) {
+        OH_ImageSourceNative_Release(src);
+        return false;
+    }
+    OH_DecodingOptions_SetPixelFormat(opts, PIXEL_FORMAT_RGBA_8888);
+    if (max_long_edge > 0 && orig_w > 0 && orig_h > 0) {
+        uint32_t le = std::max(orig_w, orig_h);
+        if (le > max_long_edge) {
+            double sc = static_cast<double>(max_long_edge) / static_cast<double>(le);
+            Image_Size dsz{
+                std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(orig_w * sc))),
+                std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(orig_h * sc)))
+            };
+            OH_DecodingOptions_SetDesiredSize(opts, &dsz);
+        }
+    }
+
+    OH_PixelmapNative* pm = nullptr;
+    rc = OH_ImageSourceNative_CreatePixelmap(src, opts, &pm);
+    OH_DecodingOptions_Release(opts);
+    OH_ImageSourceNative_Release(src);
+    if (rc != IMAGE_SUCCESS || !pm) return false;
+
+    uint32_t w = 0, h = 0, stride = 0;
+    OH_Pixelmap_ImageInfo* pinfo = nullptr;
+    if (OH_PixelmapImageInfo_Create(&pinfo) == IMAGE_SUCCESS && pinfo) {
+        if (OH_PixelmapNative_GetImageInfo(pm, pinfo) == IMAGE_SUCCESS) {
+            OH_PixelmapImageInfo_GetWidth(pinfo, &w);
+            OH_PixelmapImageInfo_GetHeight(pinfo, &h);
+            OH_PixelmapImageInfo_GetRowStride(pinfo, &stride);
+        }
+        OH_PixelmapImageInfo_Release(pinfo);
+    }
+    if (w == 0 || h == 0) {
+        OH_PixelmapNative_Release(pm);
+        return false;
+    }
+    if (stride < w * 4u) stride = w * 4u;
+    size_t packed_size = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    out_rgba.resize(packed_size);
+    size_t rsz = packed_size;
+    rc = OH_PixelmapNative_ReadPixels(pm, out_rgba.data(), &rsz);
+    OH_PixelmapNative_Release(pm);
+    if (rc != IMAGE_SUCCESS) {
+        out_rgba.clear();
+        return false;
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+void blit_fit_rgba8(
+    const uint8_t* src,
+    uint32_t sw,
+    uint32_t sh,
+    uint8_t* dst,
+    uint32_t dw,
+    uint32_t dh,
+    int box_x,
+    int box_y,
+    int box_w,
+    int box_h
+) {
+    if (!src || sw == 0 || sh == 0 || !dst || box_w <= 0 || box_h <= 0) return;
+    double scale = std::min(static_cast<double>(box_w) / sw, static_cast<double>(box_h) / sh);
+    int tw = std::max(1, static_cast<int>(std::llround(sw * scale)));
+    int th = std::max(1, static_cast<int>(std::llround(sh * scale)));
+    int ox = box_x + (box_w - tw) / 2;
+    int oy = box_y + (box_h - th) / 2;
+    for (int y = 0; y < th; ++y) {
+        int dy = oy + y;
+        if (dy < 0 || dy >= static_cast<int>(dh)) continue;
+        float sy_f = (static_cast<float>(y) + 0.5f) * static_cast<float>(sh) / static_cast<float>(th) - 0.5f;
+        uint32_t sy0 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(sy_f)), 0, static_cast<int>(sh) - 1));
+        uint32_t sy1 = std::min(sh - 1u, sy0 + 1u);
+        float wy = std::clamp(sy_f - static_cast<float>(sy0), 0.0f, 1.0f);
+        uint8_t* drow = dst + static_cast<size_t>(dy) * dw * 4u;
+        for (int x = 0; x < tw; ++x) {
+            int dx = ox + x;
+            if (dx < 0 || dx >= static_cast<int>(dw)) continue;
+            float sx_f = (static_cast<float>(x) + 0.5f) * static_cast<float>(sw) / static_cast<float>(tw) - 0.5f;
+            uint32_t sx0 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(sx_f)), 0, static_cast<int>(sw) - 1));
+            uint32_t sx1 = std::min(sw - 1u, sx0 + 1u);
+            float wx = std::clamp(sx_f - static_cast<float>(sx0), 0.0f, 1.0f);
+            const uint8_t* p00 = src + (static_cast<size_t>(sy0) * sw + sx0) * 4u;
+            const uint8_t* p10 = src + (static_cast<size_t>(sy0) * sw + sx1) * 4u;
+            const uint8_t* p01 = src + (static_cast<size_t>(sy1) * sw + sx0) * 4u;
+            const uint8_t* p11 = src + (static_cast<size_t>(sy1) * sw + sx1) * 4u;
+            uint8_t* d = drow + static_cast<size_t>(dx) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                float top = p00[c] * (1.0f - wx) + p10[c] * wx;
+                float bot = p01[c] * (1.0f - wx) + p11[c] * wx;
+                d[c] = static_cast<uint8_t>(std::clamp(top * (1.0f - wy) + bot * wy + 0.5f, 0.0f, 255.0f));
+            }
+            d[3] = 255u;
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t spk_ohos_decode_path_to_rgba8(
+    const char* path,
+    uint32_t max_long_edge,
+    uint8_t* out_rgba8,
+    uint32_t out_cap,
+    uint32_t* out_w,
+    uint32_t* out_h
+) {
+    if (!path || !*path || !out_rgba8 || out_cap == 0) return -1;
+    std::vector<uint8_t> buf;
+    uint32_t w = 0, h = 0;
+    if (!decode_path_to_rgba8(path, max_long_edge, buf, w, h) || buf.empty() || buf.size() > out_cap) {
+        return -2;
+    }
+    std::memcpy(out_rgba8, buf.data(), buf.size());
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return 0;
+}
+
+void spk_ohos_render_film_thumb_rgba8(
+    const uint8_t* src_rgba8,
+    uint32_t src_w,
+    uint32_t src_h,
+    int32_t film_style,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint8_t* out_rgba8
+) {
+    if (!src_rgba8 || !out_rgba8 || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) return;
+
+    auto s_curve = [](float x, float contrast) -> float {
+        x = std::clamp(x, 0.0f, 1.0f);
+        float c = (x - 0.5f) * contrast + 0.5f;
+        float y = c / (1.0f + std::max(0.0f, c - 0.85f) * 0.65f);
+        return std::clamp(y, 0.0f, 1.0f);
+    };
+
+    // Aspect-fill center crop from source into dst_w x dst_h
+    float src_ar = static_cast<float>(src_w) / static_cast<float>(src_h);
+    float dst_ar = static_cast<float>(dst_w) / static_cast<float>(dst_h);
+    float crop_w = static_cast<float>(src_w);
+    float crop_h = static_cast<float>(src_h);
+    float crop_x = 0.0f;
+    float crop_y = 0.0f;
+    if (src_ar > dst_ar) {
+        crop_w = static_cast<float>(src_h) * dst_ar;
+        crop_x = (static_cast<float>(src_w) - crop_w) * 0.5f;
+    } else {
+        crop_h = static_cast<float>(src_w) / dst_ar;
+        crop_y = (static_cast<float>(src_h) - crop_h) * 0.5f;
+    }
+
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        float sy = crop_y + (static_cast<float>(y) + 0.5f) * crop_h / static_cast<float>(dst_h);
+        uint32_t iy = static_cast<uint32_t>(std::clamp(static_cast<int>(sy), 0, static_cast<int>(src_h) - 1));
+        uint8_t* dst_row = out_rgba8 + static_cast<size_t>(y) * dst_w * 4u;
+        const uint8_t* src_row = src_rgba8 + static_cast<size_t>(iy) * src_w * 4u;
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            float sx = crop_x + (static_cast<float>(x) + 0.5f) * crop_w / static_cast<float>(dst_w);
+            uint32_t ix = static_cast<uint32_t>(std::clamp(static_cast<int>(sx), 0, static_cast<int>(src_w) - 1));
+            const uint8_t* sp = src_row + static_cast<size_t>(ix) * 4u;
+            float r = static_cast<float>(sp[0]) * (1.0f / 255.0f);
+            float g = static_cast<float>(sp[1]) * (1.0f / 255.0f);
+            float b = static_cast<float>(sp[2]) * (1.0f / 255.0f);
+
+            if (film_style == 1) {
+                // Kodak Portra: creamy warm pastel highlights & soft contrast
+                r = s_curve(r * 1.05f + 0.018f, 0.95f);
+                g = s_curve(g * 1.01f + 0.012f, 0.95f);
+                b = s_curve(b * 0.94f + 0.020f, 0.94f);
+            } else if (film_style == 2) {
+                // Kodak Gold / Ektar: golden amber warmth & vibrant reds
+                float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                r = s_curve(luma + (r - luma) * 1.16f + 0.032f, 1.10f);
+                g = s_curve(luma + (g - luma) * 1.10f + 0.008f, 1.08f);
+                b = s_curve(luma + (b - luma) * 1.06f - 0.038f, 1.06f);
+            } else if (film_style == 3) {
+                // CineStill 800T / Tungsten: cool teal shadows + glowing red highlights
+                float hi = std::max(0.0f, r - 0.72f);
+                r = s_curve(r * 0.94f + hi * 0.42f, 1.14f);
+                g = s_curve(g * 1.02f + 0.015f, 1.10f);
+                b = s_curve(b * 1.15f + 0.032f, 1.05f);
+            } else if (film_style == 4) {
+                // Fujifilm C-41 (Pro 400H / Superia): cool emerald greens & airy cyan shadows
+                r = s_curve(r * 0.97f + 0.012f, 1.01f);
+                g = s_curve(g * 1.06f + 0.016f, 1.02f);
+                b = s_curve(b * 1.05f + 0.018f, 1.00f);
+            } else if (film_style == 5) {
+                // E-6 Slide (Velvia / Provia / Ektachrome): high micro-contrast & rich chromaticity
+                float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                r = s_curve(luma + (r - luma) * 1.32f, 1.22f);
+                g = s_curve(luma + (g - luma) * 1.28f, 1.22f);
+                b = s_curve(luma + (b - luma) * 1.34f, 1.20f);
+            } else if (film_style == 6) {
+                // Classic Panchromatic B&W (Tri-X / HP5 / Acros)
+                float bw = s_curve(0.28f * r + 0.60f * g + 0.12f * b, 1.26f);
+                r = bw; g = bw; b = bw;
+            } else if (film_style == 7) {
+                // Kodachrome 64: iconic deep warm crimson reds & rich shadows
+                float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                r = s_curve(luma + (r - luma) * 1.24f + 0.025f, 1.18f);
+                g = s_curve(luma + (g - luma) * 1.08f - 0.008f, 1.18f);
+                b = s_curve(luma + (b - luma) * 1.05f - 0.022f, 1.16f);
+            } else if (film_style == 8) {
+                // Kodak Vision3 250D/50D / Eterna: warm cinema highlights & soft olive shadows
+                r = s_curve(r * 1.06f + 0.014f, 1.05f);
+                g = s_curve(g * 1.03f + 0.016f, 1.04f);
+                b = s_curve(b * 0.96f + 0.024f, 1.02f);
+            }
+
+            dst_row[4u * x + 0u] = static_cast<uint8_t>(std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f));
+            dst_row[4u * x + 1u] = static_cast<uint8_t>(std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f));
+            dst_row[4u * x + 2u] = static_cast<uint8_t>(std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f));
+            dst_row[4u * x + 3u] = 255u;
+        }
+    }
+}
+
+int32_t spk_ohos_compose_gallery_frame_jpeg(
+    const char* src_img_path,
+    const char* out_path,
+    int32_t frame_style,
+    const char* film_name,
+    const char* exif_text,
+    uint8_t quality,
+    int32_t is_display_p3,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (!src_img_path || !*src_img_path || !out_path || !*out_path) {
+        write_err(err_buf, err_cap, "invalid gallery frame paths");
+        return -1;
+    }
+    std::vector<uint8_t> src_rgba;
+    uint32_t sw = 0, sh = 0;
+    if (!decode_path_to_rgba8(src_img_path, 3840, src_rgba, sw, sh) || sw == 0 || sh == 0) {
+        write_err(err_buf, err_cap, "failed to decode source photo for gallery frame");
+        return -2;
+    }
+
+    const uint32_t long_edge = std::max(sw, sh);
+    const uint32_t pad_side = std::max<uint32_t>(36u, static_cast<uint32_t>(long_edge * 0.055));
+    const uint32_t pad_top = pad_side;
+    const uint32_t pad_bottom = std::max<uint32_t>(110u, static_cast<uint32_t>(long_edge * 0.145));
+    const uint32_t cw = sw + pad_side * 2u;
+    const uint32_t ch = sh + pad_top + pad_bottom;
+
+    const bool dark_mat = (frame_style == 2);
+    const uint8_t bg_r = dark_mat ? 11 : 247;
+    const uint8_t bg_g = dark_mat ? 12 : 246;
+    const uint8_t bg_b = dark_mat ? 15 : 242;
+
+    std::vector<uint8_t> canvas(static_cast<size_t>(cw) * ch * 4u);
+    fill_rect_rgba8(canvas.data(), cw, ch, 0, 0, static_cast<int>(cw), static_cast<int>(ch), bg_r, bg_g, bg_b);
+
+    // Subtle 1px archival mat bevel around the photograph
+    const uint8_t bdr_r = dark_mat ? 44 : 212;
+    const uint8_t bdr_g = dark_mat ? 47 : 210;
+    const uint8_t bdr_b = dark_mat ? 56 : 204;
+    fill_rect_rgba8(canvas.data(), cw, ch,
+                    static_cast<int>(pad_side) - 2, static_cast<int>(pad_top) - 2,
+                    static_cast<int>(sw) + 4, static_cast<int>(sh) + 4,
+                    bdr_r, bdr_g, bdr_b);
+
+    // Blit full-res photo into mat window
+    for (uint32_t y = 0; y < sh; ++y) {
+        std::memcpy(
+            canvas.data() + (static_cast<size_t>(pad_top + y) * cw + pad_side) * 4u,
+            src_rgba.data() + static_cast<size_t>(y) * sw * 4u,
+            static_cast<size_t>(sw) * 4u
+        );
+    }
+
+    // Museum-grade bottom nameplate typography
+    std::string title_str = (film_name && *film_name) ? film_name : "Kodak Portra 400";
+    std::string right_str = (exif_text && *exif_text) ? exif_text : "81-NM SPECTRAL DARKROOM";
+    std::string sub_str = "SPEKTRALAB HARMONY  |  DISPLAY P3 ANALOG ARCHIVE";
+
+    const float title_px = std::clamp(static_cast<float>(pad_bottom) * 0.27f, 22.0f, 92.0f);
+    const float sub_px = std::clamp(title_px * 0.56f, 14.0f, 50.0f);
+    const float baseline_main = static_cast<float>(pad_top + sh) + static_cast<float>(pad_bottom) * 0.48f;
+    const float baseline_sub = baseline_main + sub_px * 1.55f;
+
+    // Small Leica/darkroom signature dot next to film title
+    const int dot_sz = std::max(8, static_cast<int>(title_px * 0.34f));
+    fill_rect_rgba8(
+        canvas.data(), cw, ch,
+        static_cast<int>(pad_side),
+        static_cast<int>(baseline_main - title_px * 0.56f),
+        dot_sz, dot_sz,
+        229, 154, 60, dot_sz / 2
+    );
+
+    const uint8_t t_r = dark_mat ? 236 : 24;
+    const uint8_t t_g = dark_mat ? 236 : 24;
+    const uint8_t t_b = dark_mat ? 240 : 27;
+    const uint8_t m_r = dark_mat ? 156 : 102;
+    const uint8_t m_g = dark_mat ? 163 : 104;
+    const uint8_t m_b = dark_mat ? 175 : 112;
+
+    draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(pad_side) + dot_sz * 1.65f, baseline_main, title_px, title_str, t_r, t_g, t_b);
+    draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(pad_side), baseline_sub, sub_px, sub_str, m_r, m_g, m_b, 0.85f);
+
+    float rw = measure_text_width(right_str, sub_px * 1.15f);
+    if (rw > 0.0f && rw < static_cast<float>(sw) * 0.65f) {
+        draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(pad_side + sw) - rw, baseline_main, sub_px * 1.15f, right_str, m_r, m_g, m_b);
+    }
+
+    int32_t rc = spk_ohos_pack_rgba8_to_jpeg_path(canvas.data(), cw, ch, out_path, quality, is_display_p3, err_buf, err_cap);
+    if (rc == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "Composed gallery print frame (style=%{public}d) %{public}ux%{public}u -> %{public}s",
+                     frame_style, cw, ch, out_path);
+    }
+    return rc;
+}
+
+int32_t spk_ohos_compose_contact_sheet_jpeg(
+    const char* paths_newline_sep,
+    const char* out_path,
+    const char* header_title,
+    const char* film_rebate,
+    uint8_t quality,
+    int32_t is_display_p3,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (!paths_newline_sep || !*paths_newline_sep || !out_path || !*out_path) {
+        write_err(err_buf, err_cap, "invalid contact sheet arguments");
+        return -1;
+    }
+
+    std::vector<std::string> paths;
+    {
+        const char* p = paths_newline_sep;
+        std::string cur;
+        while (*p) {
+            if (*p == '\n' || *p == '\r') {
+                if (!cur.empty()) {
+                    paths.push_back(cur);
+                    cur.clear();
+                }
+            } else {
+                cur.push_back(*p);
+            }
+            ++p;
+        }
+        if (!cur.empty()) paths.push_back(cur);
+    }
+    if (paths.empty()) {
+        write_err(err_buf, err_cap, "no frames provided for contact sheet");
+        return -2;
+    }
+    if (paths.size() > 9) paths.resize(9);
+
+    const uint32_t cols = 3;
+    const uint32_t rows = static_cast<uint32_t>((paths.size() + cols - 1) / cols);
+    const uint32_t cw = 2400;
+    const uint32_t header_h = 156;
+    const uint32_t footer_h = 92;
+    const uint32_t strip_margin_x = 72;
+    const uint32_t strip_gap_y = 48;
+    const uint32_t rail_h = 62;
+    const uint32_t frame_h = 468;
+    const uint32_t strip_h = rail_h * 2 + frame_h;
+    const uint32_t ch = header_h + rows * strip_h + (rows - 1) * strip_gap_y + footer_h;
+
+    std::vector<uint8_t> canvas(static_cast<size_t>(cw) * ch * 4u);
+    fill_rect_rgba8(canvas.data(), cw, ch, 0, 0, static_cast<int>(cw), static_cast<int>(ch), 10, 11, 14);
+
+    // Archival Contact Sheet Header
+    std::string hdr_left = (header_title && *header_title) ? header_title : "SPEKTRALAB HARMONY  ·  35MM DARKROOM CONTACT SHEET";
+    std::string rebate_txt = (film_rebate && *film_rebate) ? film_rebate : "SPEKTRALAB SAFETY FILM 5063";
+    draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(strip_margin_x), 88.0f, 38.0f, hdr_left, 236, 236, 240);
+    draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(strip_margin_x), 126.0f, 22.0f,
+                    "81-NM SPECTRAL PROOF  |  " + std::to_string(paths.size()) + " FRAMES  |  DISPLAY P3",
+                    229, 154, 60, 0.92f);
+    fill_rect_rgba8(canvas.data(), cw, ch, static_cast<int>(strip_margin_x), 140, static_cast<int>(cw - strip_margin_x * 2), 2, 38, 42, 52);
+
+    const uint32_t strip_w = cw - strip_margin_x * 2;
+    const uint32_t frame_gap_x = 26;
+    const uint32_t frame_pad_x = 28;
+    const uint32_t frame_w = (strip_w - frame_pad_x * 2 - frame_gap_x * (cols - 1)) / cols;
+
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t sy = header_h + r * (strip_h + strip_gap_y);
+        // Film base strip background
+        fill_rect_rgba8(canvas.data(), cw, ch,
+                        static_cast<int>(strip_margin_x), static_cast<int>(sy),
+                        static_cast<int>(strip_w), static_cast<int>(strip_h),
+                        19, 20, 24, 10);
+
+        // Authentic 35mm sprocket holes along top and bottom film rails
+        const int perf_w = 26;
+        const int perf_h = 34;
+        const int perf_pitch = 64;
+        for (int px = static_cast<int>(strip_margin_x) + 22; px + perf_w < static_cast<int>(strip_margin_x + strip_w) - 16; px += perf_pitch) {
+            fill_rect_rgba8(canvas.data(), cw, ch, px, static_cast<int>(sy) + 14, perf_w, perf_h, 7, 8, 10, 6);
+            fill_rect_rgba8(canvas.data(), cw, ch, px, static_cast<int>(sy + strip_h) - 14 - perf_h, perf_w, perf_h, 7, 8, 10, 6);
+        }
+
+        // Amber edge markings on top & bottom rails
+        for (uint32_t c = 0; c < cols; ++c) {
+            size_t idx = static_cast<size_t>(r) * cols + c;
+            if (idx >= paths.size()) break;
+
+            const uint32_t fx = strip_margin_x + frame_pad_x + c * (frame_w + frame_gap_x);
+            const uint32_t fy = sy + rail_h;
+
+            // Subtle dark frame gate well
+            fill_rect_rgba8(canvas.data(), cw, ch, static_cast<int>(fx), static_cast<int>(fy),
+                            static_cast<int>(frame_w), static_cast<int>(frame_h), 5, 6, 8);
+
+            // Orange-amber frame index & film rebate markings
+            std::string fnum = std::to_string(idx + 1) + "A";
+            draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(fx + 8), static_cast<float>(sy + rail_h - 10), 17.0f,
+                            "▸ " + fnum + "   " + rebate_txt, 229, 154, 60, 0.85f);
+            draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(fx + 8), static_cast<float>(sy + strip_h - 4), 15.0f,
+                            fnum + "   SPEKTRALAB 81NM", 229, 154, 60, 0.72f);
+
+            std::vector<uint8_t> fr_rgba;
+            uint32_t fw = 0, fh = 0;
+            if (decode_path_to_rgba8(paths[idx].c_str(), 1200, fr_rgba, fw, fh)) {
+                blit_fit_rgba8(fr_rgba.data(), fw, fh, canvas.data(), cw, ch,
+                               static_cast<int>(fx + 4), static_cast<int>(fy + 4),
+                               static_cast<int>(frame_w - 8), static_cast<int>(frame_h - 8));
+            }
+        }
+    }
+
+    draw_text_rgba8(canvas.data(), cw, ch, static_cast<float>(strip_margin_x), static_cast<float>(ch - 34), 20.0f,
+                    "CONTACT PROOF PRINTED IN PURE CANGJIE / VULKAN DARKROOM  ·  SPEKTRALAB HARMONY 2.1",
+                    128, 134, 148, 0.85f);
+
+    int32_t rc = spk_ohos_pack_rgba8_to_jpeg_path(canvas.data(), cw, ch, out_path, quality, is_display_p3, err_buf, err_cap);
+    if (rc == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "Composed 35mm contact sheet (%{public}zu frames) %{public}ux%{public}u -> %{public}s",
+                     paths.size(), cw, ch, out_path);
+    }
+    return rc;
+}
+
+void spk_ohos_apply_local_exposure_f32(
+    const float* src_rgb,
+    float* dst_rgb,
+    uint32_t width,
+    uint32_t height,
+    int32_t input_is_linear,
+    float sky_ev,
+    float sky_horizon,
+    float subject_ev,
+    float subject_cx,
+    float subject_cy,
+    const float* brush_data,
+    uint32_t brush_count
+) {
+    if (!src_rgb || !dst_rgb || width == 0 || height == 0) return;
+
+    const bool has_sky = (std::fabs(sky_ev) > 0.005f);
+    const bool has_subj = (std::fabs(subject_ev) > 0.005f);
+    const uint32_t n_brush = (brush_data && brush_count > 0) ? std::min<uint32_t>(brush_count, 160u) : 0u;
+    const size_t total_floats = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+    if (!has_sky && !has_subj && n_brush == 0u) {
+        if (src_rgb != dst_rgb) {
+            std::memcpy(dst_rgb, src_rgb, total_floats * sizeof(float));
+        }
+        return;
+    }
+
+    // Build a smooth 128x128 feathered exposure-stop grid (zero banding, ultra-fast bilinear lookup)
+    constexpr uint32_t kGridW = 128;
+    constexpr uint32_t kGridH = 128;
+    std::vector<float> ev_grid(kGridW * kGridH, 0.0f);
+
+    const float horiz = std::clamp(sky_horizon, 0.15f, 0.85f);
+    const float feather = 0.24f;
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float scx = std::clamp(subject_cx, 0.05f, 0.95f);
+    const float scy = std::clamp(subject_cy, 0.05f, 0.95f);
+
+    for (uint32_t gy = 0; gy < kGridH; ++gy) {
+        const float ny = (static_cast<float>(gy) + 0.5f) / static_cast<float>(kGridH);
+        float sky_contrib = 0.0f;
+        if (has_sky) {
+            // Smoothstep physical GND transition across horizon (1.0 in upper sky -> 0.0 below)
+            float t = std::clamp((ny - (horiz - feather * 0.5f)) / feather, 0.0f, 1.0f);
+            float mask = 1.0f - (t * t * (3.0f - 2.0f * t));
+            sky_contrib = sky_ev * mask;
+        }
+        for (uint32_t gx = 0; gx < kGridW; ++gx) {
+            const float nx = (static_cast<float>(gx) + 0.5f) / static_cast<float>(kGridW);
+            float ev = sky_contrib;
+
+            if (has_subj) {
+                float dx = (nx - scx) * (aspect > 1.0f ? aspect : 1.0f);
+                float dy = (ny - scy) * (aspect < 1.0f ? (1.0f / aspect) : 1.0f);
+                float r2 = (dx * dx + dy * dy) / (0.34f * 0.34f);
+                float mask = std::exp(-1.15f * r2);
+                ev += subject_ev * mask;
+            }
+
+            for (uint32_t b = 0; b < n_brush; ++b) {
+                const float bx = brush_data[b * 4u + 0u];
+                const float by = brush_data[b * 4u + 1u];
+                const float br = std::max(0.03f, brush_data[b * 4u + 2u]);
+                const float bev = brush_data[b * 4u + 3u];
+                float dx = (nx - bx) * (aspect > 1.0f ? aspect : 1.0f);
+                float dy = (ny - by) * (aspect < 1.0f ? (1.0f / aspect) : 1.0f);
+                float d2 = dx * dx + dy * dy;
+                float r2 = br * br;
+                if (d2 < r2 * 3.0f) {
+                    ev += bev * std::exp(-2.2f * (d2 / r2));
+                }
+            }
+
+            ev_grid[gy * kGridW + gx] = std::clamp(ev, -3.5f, 3.5f);
+        }
+    }
+
+    // Apply physical irradiance multiplier 2^(ev) in linear light space
+    const float inv_w = static_cast<float>(kGridW - 1) / static_cast<float>(std::max<uint32_t>(1u, width - 1u));
+    const float inv_h = static_cast<float>(kGridH - 1) / static_cast<float>(std::max<uint32_t>(1u, height - 1u));
+
+    for (uint32_t y = 0; y < height; ++y) {
+        const float fy = static_cast<float>(y) * inv_h;
+        const uint32_t y0 = std::min<uint32_t>(kGridH - 1, static_cast<uint32_t>(fy));
+        const uint32_t y1 = std::min<uint32_t>(kGridH - 1, y0 + 1);
+        const float wy = fy - static_cast<float>(y0);
+        const float* row0 = ev_grid.data() + y0 * kGridW;
+        const float* row1 = ev_grid.data() + y1 * kGridW;
+        const float* src_row = src_rgb + static_cast<size_t>(y) * width * 3u;
+        float* dst_row = dst_rgb + static_cast<size_t>(y) * width * 3u;
+
+        for (uint32_t x = 0; x < width; ++x) {
+            const float fx = static_cast<float>(x) * inv_w;
+            const uint32_t x0 = std::min<uint32_t>(kGridW - 1, static_cast<uint32_t>(fx));
+            const uint32_t x1 = std::min<uint32_t>(kGridW - 1, x0 + 1);
+            const float wx = fx - static_cast<float>(x0);
+
+            const float ev = (row0[x0] * (1.0f - wx) + row0[x1] * wx) * (1.0f - wy)
+                           + (row1[x0] * (1.0f - wx) + row1[x1] * wx) * wy;
+
+            const float r0 = src_row[3u * x + 0u];
+            const float g0 = src_row[3u * x + 1u];
+            const float b0 = src_row[3u * x + 2u];
+            if (std::fabs(ev) < 0.002f) {
+                dst_row[3u * x + 0u] = r0;
+                dst_row[3u * x + 1u] = g0;
+                dst_row[3u * x + 2u] = b0;
+                continue;
+            }
+            const float gain = std::exp2(ev);
+            if (input_is_linear) {
+                dst_row[3u * x + 0u] = std::max(0.0f, r0 * gain);
+                dst_row[3u * x + 1u] = std::max(0.0f, g0 * gain);
+                dst_row[3u * x + 2u] = std::max(0.0f, b0 * gain);
+            } else {
+                // Convert display-referred sRGB/P3 -> linear irradiance -> multiply -> smooth shoulder encode
+                float lr = srgb_to_linear(r0) * gain;
+                float lg = srgb_to_linear(g0) * gain;
+                float lb = srgb_to_linear(b0) * gain;
+                // Gentle physical highlight preservation (prevents harsh clipping at 1.0 before emulsion)
+                auto soft_cap = [](float v) -> float {
+                    if (v <= 0.0f) return 0.0f;
+                    if (v <= 0.88f) return v;
+                    return 0.88f + 0.12f * std::tanh((v - 0.88f) / 0.18f);
+                };
+                dst_row[3u * x + 0u] = linear_to_srgb(soft_cap(lr));
+                dst_row[3u * x + 1u] = linear_to_srgb(soft_cap(lg));
+                dst_row[3u * x + 2u] = linear_to_srgb(soft_cap(lb));
+            }
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Pre-emulsion local exposure applied %{public}ux%{public}u (sky=%{public}.2fEV subj=%{public}.2fEV brushes=%{public}u linear=%{public}d)",
+                 width, height, sky_ev, subject_ev, n_brush, input_is_linear);
 }
 
 int32_t spk_ohos_engine_smoke_test(

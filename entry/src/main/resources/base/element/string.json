@@ -19,6 +19,18 @@
     {
       "name": "camera_reason",
       "value": "用于纯仓颉旁轴物理胶片相机实时取景与直拍直出显影"
+    },
+    {
+      "name": "shortcut_camera_label",
+      "value": "胶片旁轴快拍"
+    },
+    {
+      "name": "shortcut_portra_label",
+      "value": "Portra 400 暗房"
+    },
+    {
+      "name": "shortcut_raw_label",
+      "value": "导入 16-bit RAW"
     }
   ]
 }

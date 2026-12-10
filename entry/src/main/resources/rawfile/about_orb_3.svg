@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <radialGradient id="halo3" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#2563EB" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="body3" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#E0F7FF"/>
+      <stop offset="28%" stop-color="#60C5FA"/>
+      <stop offset="68%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </radialGradient>
+    <linearGradient id="aurora3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#A78BFA" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.6"/>
+    </linearGradient>
+    <linearGradient id="ring3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#E0F2FE" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.2"/>
+    </linearGradient>
+    <radialGradient id="blush3" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF74A4" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#FF74A4" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip3"><circle cx="120" cy="116" r="64"/></clipPath>
+  </defs>
+  <circle cx="120" cy="116" r="108" fill="url(#halo3)"/>
+  <ellipse cx="120" cy="202" rx="44" ry="8" fill="#000000" opacity="0.42"/>
+  <!-- HarmonyOS Knock Concentric Ripples -->
+  <circle cx="120" cy="116" r="80" fill="none" stroke="#7DD3FC" stroke-width="1.6" opacity="0.35"/>
+  <circle cx="120" cy="116" r="95" fill="none" stroke="#38BDF8" stroke-width="1.2" stroke-dasharray="10 8" opacity="0.28"/>
+  <circle cx="120" cy="116" r="64" fill="url(#body3)"/>
+  <g clip-path="url(#clip3)">
+    <path d="M40,146 Q100,90 154,132 T212,102 L212,195 L40,195 Z" fill="url(#aurora3)" opacity="0.58"/>
+    <ellipse cx="96" cy="78" rx="34" ry="18" fill="#FFFFFF" opacity="0.48" transform="rotate(-24 96 78)"/>
+    <circle cx="77" cy="95" r="5.5" fill="#FFFFFF" opacity="0.55"/>
+  </g>
+  <circle cx="120" cy="116" r="63" fill="none" stroke="#E0F2FE" stroke-width="2" opacity="0.5"/>
+  <circle cx="91" cy="128" r="13" fill="url(#blush3)"/>
+  <circle cx="149" cy="128" r="13" fill="url(#blush3)"/>
+  <!-- Playful Winking Kawaii Face -->
+  <ellipse cx="101" cy="113" rx="6.5" ry="8.5" fill="#0F172A"/>
+  <circle cx="103.5" cy="109.5" r="2.8" fill="#FFFFFF"/>
+  <path d="M130,115 Q139,104 148,115" fill="none" stroke="#0F172A" stroke-width="4.6" stroke-linecap="round"/>
+  <path d="M113,125 Q120,133 127,125" fill="none" stroke="#0F172A" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M38,142 Q120,174 202,90" fill="none" stroke="url(#ring3)" stroke-width="2.8" stroke-linecap="round"/>
+  <path d="M188,60 L191,69 L200,72 L191,75 L188,84 L185,75 L176,72 L185,69 Z" fill="#BAE6FD"/>
+  <circle cx="52" cy="78" r="4.8" fill="#F5B82E"/>
+  <circle cx="192" cy="154" r="4" fill="#34D399"/>
+</svg>

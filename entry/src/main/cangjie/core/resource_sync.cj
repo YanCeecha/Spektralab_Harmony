@@ -7,11 +7,69 @@ import std.fs.Path
 import std.fs.exists
 import std.collection.ArrayList
 import kit.AbilityKit.UIAbilityContext
+import kit.CoreFileKit.getUriFromPath
 import kit.PerformanceAnalysisKit.Hilog
 
 public class ResourceSync {
     private static let RAW_PREFIX: String = "engine_resources"
     private static let MANIFEST_NAME: String = "manifest.txt"
+
+    public static func ensureAboutOrbUris(ctx: UIAbilityContext): Array<String> {
+        let names = ["about_orb_1.svg", "about_orb_2.svg", "about_orb_3.svg", "about_orb_4.svg"]
+        let uris = ArrayList<String>()
+        for (name in names) {
+            let dstPath = "${ctx.filesDir}/${name}"
+            try {
+                let data = ctx.resourceManager.getRawFileContent(name)
+                File.writeTo(Path(dstPath), data)
+                uris.add(getUriFromPath(dstPath))
+            } catch (e: Exception) {
+                Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["ensureAboutOrbUris warn (${name}): ${e.message}"])
+                uris.add("")
+            }
+        }
+        return uris.toArray()
+    }
+
+    public static func ensureDarkroomIconUris(ctx: UIAbilityContext): Array<String> {
+        let names = [
+            "ic_undo.svg",
+            "ic_redo.svg",
+            "ic_import.svg",
+            "ic_export.svg",
+            "ic_camera.svg",
+            "ic_split.svg",
+            "ic_compare.svg",
+            "ic_film_brand.svg"
+        ]
+        let uris = ArrayList<String>()
+        for (name in names) {
+            let dstPath = "${ctx.filesDir}/${name}"
+            try {
+                let data = ctx.resourceManager.getRawFileContent(name)
+                File.writeTo(Path(dstPath), data)
+                uris.add(getUriFromPath(dstPath))
+            } catch (e: Exception) {
+                Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["ensureDarkroomIconUris warn (${name}): ${e.message}"])
+                uris.add("")
+            }
+        }
+        return uris.toArray()
+    }
+
+    public static func ensureFilmstripHeroPath(ctx: UIAbilityContext): Option<String> {
+        let dstPath = "${ctx.filesDir}/filmstrip_hero.jpg"
+        try {
+            if (!exists(Path(dstPath))) {
+                let data = ctx.resourceManager.getRawFileContent("filmstrip_hero.jpg")
+                File.writeTo(Path(dstPath), data)
+            }
+            return Some(dstPath)
+        } catch (e: Exception) {
+            Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["ensureFilmstripHeroPath warn: ${e.message}"])
+            return None
+        }
+    }
 
     public static func ensureEngineResources(
         ctx: UIAbilityContext,

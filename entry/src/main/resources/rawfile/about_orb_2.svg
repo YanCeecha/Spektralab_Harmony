@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <radialGradient id="halo2" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.45"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="body2" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#E6FFF4"/>
+      <stop offset="28%" stop-color="#5EEAD4"/>
+      <stop offset="68%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#064E3B"/>
+    </radialGradient>
+    <linearGradient id="aurora2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A7F3D0" stop-opacity="0.8"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#FDE047" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="ring2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#A7F3D0" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.18"/>
+    </linearGradient>
+    <radialGradient id="blush2" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF6B9D" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#FF6B9D" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip2"><circle cx="120" cy="116" r="64"/></clipPath>
+  </defs>
+  <circle cx="120" cy="116" r="108" fill="url(#halo2)"/>
+  <ellipse cx="120" cy="202" rx="44" ry="8" fill="#000000" opacity="0.42"/>
+  <ellipse cx="120" cy="118" rx="92" ry="30" fill="none" stroke="url(#ring2)" stroke-width="2.5" transform="rotate(16 120 118)" opacity="0.55"/>
+  <circle cx="120" cy="116" r="64" fill="url(#body2)"/>
+  <g clip-path="url(#clip2)">
+    <path d="M40,144 Q102,92 152,136 T212,110 L212,195 L40,195 Z" fill="url(#aurora2)" opacity="0.55"/>
+    <ellipse cx="96" cy="78" rx="34" ry="18" fill="#FFFFFF" opacity="0.45" transform="rotate(-24 96 78)"/>
+    <circle cx="77" cy="95" r="5.5" fill="#FFFFFF" opacity="0.52"/>
+  </g>
+  <circle cx="120" cy="116" r="63" fill="none" stroke="#ECFDF5" stroke-width="2" opacity="0.48"/>
+  <circle cx="91" cy="129" r="13" fill="url(#blush2)"/>
+  <circle cx="149" cy="129" r="13" fill="url(#blush2)"/>
+  <!-- Bright Sparkling Eyes -->
+  <ellipse cx="101" cy="113" rx="6.5" ry="8.5" fill="#052E24"/>
+  <ellipse cx="139" cy="113" rx="6.5" ry="8.5" fill="#052E24"/>
+  <circle cx="103.5" cy="109.5" r="2.8" fill="#FFFFFF"/>
+  <circle cx="141.5" cy="109.5" r="2.8" fill="#FFFFFF"/>
+  <circle cx="98.5" cy="116.5" r="1.4" fill="#A7F3D0"/>
+  <circle cx="136.5" cy="116.5" r="1.4" fill="#A7F3D0"/>
+  <path d="M113,126 Q120,133 127,126" fill="none" stroke="#052E24" stroke-width="3.2" stroke-linecap="round"/>
+  <!-- Front Ribbon & P3 Gamut Diamonds -->
+  <path d="M36,96 Q120,174 204,136" fill="none" stroke="url(#ring2)" stroke-width="3" stroke-linecap="round"/>
+  <path d="M192,68 L195,77 L204,80 L195,83 L192,92 L189,83 L180,80 L189,77 Z" fill="#6EE7B7"/>
+  <path d="M48,142 L50,148 L56,150 L50,152 L48,158 L46,152 L40,150 L46,148 Z" fill="#FDE047"/>
+  <circle cx="56" cy="70" r="4.5" fill="#38BDF8"/>
+</svg>

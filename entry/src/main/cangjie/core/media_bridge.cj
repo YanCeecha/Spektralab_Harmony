@@ -92,6 +92,70 @@ class AssetsCreationCallback <: Callback1Argument<Array<String>> {
     }
 }
 
+class BatchAssetsCreationCallback <: Callback1Argument<Array<String>> {
+    private let srcSandboxPaths: Array<String>
+    private let onDone: (Bool, String) -> Unit
+
+    public init(srcSandboxPaths: Array<String>, onDone: (Bool, String) -> Unit) {
+        this.srcSandboxPaths = srcSandboxPaths
+        this.onDone = onDone
+    }
+
+    public func invoke(err: Option<BusinessException>, uris: Array<String>): Unit {
+        match (err) {
+            case Some(e) =>
+                onDone(false, "批量相册授权取消或失败: ${e.message}")
+                return
+            case None => ()
+        }
+        if (uris.size == 0) {
+            onDone(false, "用户取消整卷保存到相册")
+            return
+        }
+        let n = if (uris.size < srcSandboxPaths.size) { uris.size } else { srcSandboxPaths.size }
+        var savedCount: Int64 = 0
+        var totalBytes: Int64 = 0
+        for (i in 0..n) {
+            let srcPath = srcSandboxPaths[i]
+            let dstUri = uris[i]
+            if (dstUri.isEmpty()) {
+                continue
+            }
+            try {
+                let srcFile = FileIo.open(srcPath, mode: OpenMode.READ_ONLY)
+                let dstFile = try {
+                    FileIo.open(dstUri, mode: OpenMode.READ_WRITE)
+                } catch (_: Exception) {
+                    FileIo.open(dstUri, mode: OpenMode.WRITE_ONLY)
+                }
+                try {
+                    let (okCopy, bytes, _) = copyFdToFd(srcFile.fd, dstFile.fd)
+                    if (okCopy) {
+                        savedCount += 1
+                        totalBytes += bytes
+                    }
+                } finally {
+                    FileIo.close(srcFile)
+                    FileIo.close(dstFile)
+                }
+            } catch (e: Exception) {
+                Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["Batch gallery write #${i} failed: ${e.message}"])
+            }
+        }
+        if (savedCount == 0) {
+            onDone(false, "整卷写入相册失败")
+            return
+        }
+        let mbTenth = (totalBytes * 10) / (1024 * 1024)
+        let sizeStr = if (mbTenth >= 10) {
+            "${mbTenth / 10}.${mbTenth % 10} MB"
+        } else {
+            "${totalBytes / 1024} KB"
+        }
+        onDone(true, "整卷 ${savedCount} 张全分辨率成片已保存至系统相册 (${sizeStr})")
+    }
+}
+
 public class MediaBridge {
     private static var sharedJsRuntime: Option<JSRuntime> = None
 
@@ -456,6 +520,132 @@ public class MediaBridge {
         } catch (e: Exception) {
             Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["showAssetsCreationDialog failed: ${e.message}"])
             onDone(false, "保存弹窗调用失败: ${e.message}")
+        }
+    }
+
+    // Save multiple rendered film-roll sandbox photos in ONE system gallery confirmation dialog
+    public static func saveSandboxImagesBatchToGallery(
+        ctx: UIAbilityContext,
+        sandboxPaths: Array<String>,
+        isPng: Bool,
+        onDone: (Bool, String) -> Unit
+    ): Unit {
+        if (sandboxPaths.size == 0) {
+            onDone(false, "没有可保存的成片")
+            return
+        }
+        try {
+            let helper = getPhotoAccessHelper(ctx)
+            let ext = if (isPng) { "png" } else { "jpg" }
+            let ts = DateTime.now().toUnixTimeStamp().toSeconds()
+            let srcUris = ArrayList<String>()
+            let cfgs = ArrayList<PhotoCreationConfig>()
+            for (i in 0..sandboxPaths.size) {
+                srcUris.add(getUriFromPath(sandboxPaths[i]))
+                let title = "SpektraLab_Roll_${ts}_${i + 1}"
+                cfgs.add(PhotoCreationConfig(
+                    ext,
+                    PhotoType.Image,
+                    title: title,
+                    subtype: PhotoSubtype.Default
+                ))
+            }
+            helper.showAssetsCreationDialog(
+                srcUris.toArray(),
+                cfgs.toArray(),
+                BatchAssetsCreationCallback(sandboxPaths, onDone)
+            )
+        } catch (e: Exception) {
+            Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["Batch showAssetsCreationDialog failed: ${e.message}"])
+            onDone(false, "整卷保存弹窗调用失败: ${e.message}")
+        }
+    }
+
+    // Save a 16-bit lossless TIFF archive via official @ohos.file.picker.DocumentViewPicker.save (zero storage perms!)
+    public static func saveSandboxFileViaDocumentPicker(
+        ctx: UIAbilityContext,
+        sandboxPath: String,
+        suggestedFileName: String,
+        onDone: (Bool, String) -> Unit
+    ): Unit {
+        try {
+            let jsCtx = getSharedJsContext()
+            jsCtx.postJSTask({ =>
+                try {
+                    let modVal = jsCtx.requireSystemNativeModule("file.picker")
+                    if (modVal.isUndefined() || modVal.isNull()) {
+                        onDone(false, "系统文件保存选择器不可用")
+                        return
+                    }
+                    let pickerMod = modVal.asObject()
+                    let docPickerCtor = pickerMod.getProperty("DocumentViewPicker").asClass()
+                    let baseCtx: Context = ctx
+                    let jsAbilityCtx = baseCtx.toJSValue(jsCtx)
+                    let docPicker = docPickerCtor.new(jsAbilityCtx).asObject()
+
+                    let opts = jsCtx.object()
+                    let names = jsCtx.array([jsCtx.string(suggestedFileName).toJSValue()])
+                    opts.setProperty("newFileNames", names.toJSValue())
+
+                    let promiseVal = docPicker.callMethod("save", [opts.toJSValue()])
+                    let promise = promiseVal.asPromise()
+                    let onOk = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                        if (info.count > 0 && info[0].isArray()) {
+                            let arr = info[0].asArray()
+                            if (arr.size > 0) {
+                                let dstUri = arr[0].toString()
+                                if (!dstUri.isEmpty()) {
+                                    spawn {
+                                        try {
+                                            let srcFile = FileIo.open(sandboxPath, mode: OpenMode.READ_ONLY)
+                                            let dstFile = try {
+                                                FileIo.open(dstUri, mode: OpenMode.READ_WRITE | OpenMode.TRUNC)
+                                            } catch (_: Exception) {
+                                                FileIo.open(dstUri, mode: OpenMode.READ_WRITE)
+                                            }
+                                            var copiedBytes: Int64 = 0
+                                            try {
+                                                let (okCopy, bytes, errCopy) = copyFdToFd(srcFile.fd, dstFile.fd)
+                                                copiedBytes = bytes
+                                                if (!okCopy) {
+                                                    onDone(false, "16-bit 归档写入失败: ${errCopy}")
+                                                    return
+                                                }
+                                            } finally {
+                                                FileIo.close(srcFile)
+                                                FileIo.close(dstFile)
+                                            }
+                                            let mbTenth = (copiedBytes * 10) / (1024 * 1024)
+                                            let sizeStr = if (mbTenth >= 10) {
+                                                "${mbTenth / 10}.${mbTenth % 10} MB"
+                                            } else {
+                                                "${copiedBytes / 1024} KB"
+                                            }
+                                            Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["16-bit TIFF saved OK: ${copiedBytes} bytes -> ${dstUri}"])
+                                            onDone(true, "已导出 16-bit 无损 TIFF 归档 (${sizeStr})")
+                                        } catch (e: Exception) {
+                                            onDone(false, "16-bit 归档写入失败: ${e.message}")
+                                        }
+                                    }
+                                    return jsCtx.undefined().toJSValue()
+                                }
+                            }
+                        }
+                        onDone(false, "已取消保存 16-bit 归档")
+                        return jsCtx.undefined().toJSValue()
+                    })
+                    let onErr = jsCtx.function({ _: JSContext, info: JSCallInfo =>
+                        let msg = if (info.count > 0) { info[0].toString() } else { "用户取消" }
+                        onDone(false, "保存 16-bit 归档取消: ${msg}")
+                        return jsCtx.undefined().toJSValue()
+                    })
+                    promise.then(onOk, onRejected: Some(onErr))
+                } catch (e: Exception) {
+                    onDone(false, "无法拉起系统文件保存: ${e.message}")
+                }
+            })
+        } catch (e: Exception) {
+            onDone(false, "文件保存模块初始化失败: ${e.message}")
         }
     }
 }

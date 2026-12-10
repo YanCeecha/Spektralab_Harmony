@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <radialGradient id="halo4" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#D946EF" stop-opacity="0.45"/>
+      <stop offset="55%" stop-color="#8B5CF6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="body4" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#FCE7F3"/>
+      <stop offset="28%" stop-color="#E879F9"/>
+      <stop offset="68%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#2E1065"/>
+    </radialGradient>
+    <linearGradient id="aurora4" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5D0FE" stop-opacity="0.82"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0.62"/>
+    </linearGradient>
+    <linearGradient id="ring4" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F0ABFC" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#FDE68A" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.18"/>
+    </linearGradient>
+    <radialGradient id="blush4" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF5E99" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#FF5E99" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip4"><circle cx="120" cy="116" r="64"/></clipPath>
+  </defs>
+  <circle cx="120" cy="116" r="108" fill="url(#halo4)"/>
+  <ellipse cx="120" cy="202" rx="44" ry="8" fill="#000000" opacity="0.42"/>
+  <ellipse cx="120" cy="118" rx="92" ry="28" fill="none" stroke="url(#ring4)" stroke-width="2.4" transform="rotate(-22 120 118)" opacity="0.55"/>
+  <ellipse cx="120" cy="118" rx="92" ry="28" fill="none" stroke="url(#ring4)" stroke-width="1.8" transform="rotate(22 120 118)" opacity="0.4"/>
+  <circle cx="120" cy="116" r="64" fill="url(#body4)"/>
+  <g clip-path="url(#clip4)">
+    <path d="M40,148 Q104,88 158,136 T214,104 L214,195 L40,195 Z" fill="url(#aurora4)" opacity="0.58"/>
+    <ellipse cx="96" cy="78" rx="34" ry="18" fill="#FFFFFF" opacity="0.46" transform="rotate(-24 96 78)"/>
+    <circle cx="77" cy="95" r="5.5" fill="#FFFFFF" opacity="0.52"/>
+  </g>
+  <circle cx="120" cy="116" r="63" fill="none" stroke="#FAE8FF" stroke-width="2" opacity="0.5"/>
+  <circle cx="91" cy="128" r="13" fill="url(#blush4)"/>
+  <circle cx="149" cy="128" r="13" fill="url(#blush4)"/>
+  <!-- Starry Dreamy Eyes -->
+  <ellipse cx="101" cy="113" rx="6.5" ry="8.5" fill="#1E1038"/>
+  <ellipse cx="139" cy="113" rx="6.5" ry="8.5" fill="#1E1038"/>
+  <path d="M101,106.5 L102.5,110 L106,111.5 L102.5,113 L101,116.5 L99.5,113 L96,111.5 L99.5,110 Z" fill="#FFFBEB"/>
+  <path d="M139,106.5 L140.5,110 L144,111.5 L140.5,113 L139,116.5 L137.5,113 L134,111.5 L137.5,110 Z" fill="#FFFBEB"/>
+  <path d="M113,125 Q120,132 127,125" fill="none" stroke="#1E1038" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M188,62 L191,71 L200,74 L191,77 L188,86 L185,77 L176,74 L185,71 Z" fill="#FDE68A"/>
+  <path d="M48,76 L50,82 L56,84 L50,86 L48,92 L46,86 L40,84 L46,82 Z" fill="#38BDF8"/>
+  <circle cx="196" cy="148" r="4.5" fill="#F0ABFC"/>
+</svg>

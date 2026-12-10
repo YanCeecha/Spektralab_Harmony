@@ -240,6 +240,101 @@ int32_t spk_ohos_cam_poll_capture(char* out_msg, uint32_t msg_cap);
 
 void spk_ohos_cam_stop(void);
 
+/* Dynamically scan all bundled film & print JSON profiles under <resources_dir>/profiles/.
+ * Writes TSV lines: kind\tid\tname\tcategory\tisSlide\tisBw\tdefaultPrint\n
+ * Returns number of profiles written, or <0 on failure. */
+int32_t spk_ohos_scan_profiles(
+    const char* resources_dir,
+    char* out_tsv,
+    uint32_t out_cap
+);
+
+/* Write true 16-bit/channel uncompressed RGB TIFF archive directly from engine rgba16 buffer.
+ * Preserves full 16-bit tonal precision (0..65535) with Software & ColorSpace metadata.
+ * Returns 0 on success, <0 on failure. */
+int32_t spk_ohos_pack_rgba16_to_tiff_path(
+    const uint16_t* rgba16,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride_px,
+    const char* out_path,
+    const char* software_tag,
+    const char* output_color_space,
+    char* err_buf,
+    uint32_t err_cap
+);
+
+/* Decode a JPEG/PNG file at path into tightly-packed RGBA8888 (downsampled to max_long_edge).
+ * Caller passes preallocated out_rgba8 of capacity out_cap. Writes *out_w, *out_h. Returns 0 on success. */
+int32_t spk_ohos_decode_path_to_rgba8(
+    const char* path,
+    uint32_t max_long_edge,
+    uint8_t* out_rgba8,
+    uint32_t out_cap,
+    uint32_t* out_w,
+    uint32_t* out_h
+);
+
+/* Render a fast aspect-fill filmstrip thumbnail (dst_w x dst_h RGBA8888) from an RGBA8888 source photo
+ * with calibrated real-time film emulsion look (style 0..8). */
+void spk_ohos_render_film_thumb_rgba8(
+    const uint8_t* src_rgba8,
+    uint32_t src_w,
+    uint32_t src_h,
+    int32_t film_style,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint8_t* out_rgba8
+);
+
+/* Wrap a rendered photo JPEG/PNG in an archival Gallery Print Frame (frame_style: 1=White Gallery, 2=Darkroom Obsidian)
+ * with anti-aliased HarmonyOS Sans typography (Film Stock Name + EXIF metadata + SpektraLab nameplate).
+ * Writes Display P3/sRGB ICC-tagged JPEG to out_path. Returns 0 on success, <0 on failure. */
+int32_t spk_ohos_compose_gallery_frame_jpeg(
+    const char* src_img_path,
+    const char* out_path,
+    int32_t frame_style,
+    const char* film_name,
+    const char* exif_text,
+    uint8_t quality,
+    int32_t is_display_p3,
+    char* err_buf,
+    uint32_t err_cap
+);
+
+/* Stitch 1..9 developed frame image paths (newline-separated) into an authentic 35mm Darkroom Contact Sheet
+ * with sprocket holes, amber frame numbering (1A..9A), and film rebate markings. Returns 0 on success, <0 on failure. */
+int32_t spk_ohos_compose_contact_sheet_jpeg(
+    const char* paths_newline_sep,
+    const char* out_path,
+    const char* header_title,
+    const char* film_rebate,
+    uint8_t quality,
+    int32_t is_display_p3,
+    char* err_buf,
+    uint32_t err_cap
+);
+
+/* Clean-room linear-light Pre-Emulsion Physical Dodge & Burn kernel (Phase 2.1-B).
+ * Applies feathered Sky GND gradient, Subject radial light, and up to 128 hand-painted / M-Pencil
+ * pressure brush stamps in linear irradiance space (L_out = L_in * 2^(ev * mask)) BEFORE the
+ * 81-nm film emulsion H&D curves, halation, and grain.
+ * brush_data layout: 4 floats per stamp [norm_x, norm_y, norm_radius, ev_delta]. */
+void spk_ohos_apply_local_exposure_f32(
+    const float* src_rgb,
+    float* dst_rgb,
+    uint32_t width,
+    uint32_t height,
+    int32_t input_is_linear,
+    float sky_ev,
+    float sky_horizon,
+    float subject_ev,
+    float subject_cx,
+    float subject_cy,
+    const float* brush_data,
+    uint32_t brush_count
+);
+
 /* Run end-to-end self-test of upstream SpektraLab engine on this device's Vulkan GPU.
  * Writes human-readable JSON report into out_json. Returns 0 on pass, <0 on failure. */
 int32_t spk_ohos_engine_smoke_test(

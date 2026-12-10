@@ -1,6 +1,7 @@
 package ohos_app_cangjie_entry
 
 import std.collection.ArrayList
+import std.collection.HashMap
 import std.math.sqrt
 import std.sync.AtomicInt64
 import std.time.DateTime
@@ -13,6 +14,8 @@ import ohos.arkui.state_macro_manage.Builder
 import ohos.base.launch
 
 import ohos_app_cangjie_entry.core.AppContextHolder
+import ohos_app_cangjie_entry.core.ContinuationSnapshot
+import ohos_app_cangjie_entry.core.DarkroomLiveCapsule
 import ohos_app_cangjie_entry.core.DarkroomStore
 import ohos_app_cangjie_entry.core.DistributedRecipeSync
 import ohos_app_cangjie_entry.core.FilmCanisterPayload
@@ -34,7 +37,11 @@ import ohos_app_cangjie_entry.core.StockCatalog
 import ohos_app_cangjie_entry.core.StockOption
 import ohos_app_cangjie_entry.ffi.DecodedPhotoResult
 import ohos_app_cangjie_entry.ffi.VulkanDiagnostics
+import ohos_app_cangjie_entry.ffi.composeContactSheetJpeg
+import ohos_app_cangjie_entry.ffi.composeGalleryFrameJpeg
+import ohos_app_cangjie_entry.ffi.decodePathToRgba8
 import ohos_app_cangjie_entry.ffi.getLibRawVersion
+import ohos_app_cangjie_entry.ffi.renderFilmThumbRgba8
 import ohos_app_cangjie_entry.ffi.triggerHapticTick
 
 @Entry
@@ -45,6 +52,7 @@ class EntryView {
     private let distributedSync: DistributedRecipeSync = DistributedRecipeSync()
     private let lightMeter: HardwareLightMeter = HardwareLightMeter()
     private let shareBridge: FilmShareBridge = FilmShareBridge()
+    private let liveCapsule: DarkroomLiveCapsule = DarkroomLiveCapsule()
     private let rangefinderCamera: RangefinderFilmCamera = RangefinderFilmCamera()
     private let tabSwiperController: SwiperController = SwiperController()
     private var params: FilmParams = FilmParams()
@@ -88,6 +96,8 @@ class EntryView {
     @State var isWideLayout: Bool = false
     @State var canvasWidthVp: Float64 = 360.0
     @State var canvasHeightVp: Float64 = 380.0
+    private var touchSurfOffsetX: Float64 = 10.0
+    private var touchSurfOffsetY: Float64 = 68.0
 
     // Undo / Redo reactive indicators
     @State var canUndo: Bool = false
@@ -175,6 +185,23 @@ class EntryView {
     @State var dirCouplersAmount: Float64 = 1.0
     @State var lensBlurUm: Float64 = 0.0
 
+    // Phase 2.1-B: Clean-Room Linear Pre-Emulsion Physical Dodge & Burn
+    @State var localExpActive: Bool = false
+    @State var localSkyEv: Float64 = 0.0
+    @State var localSkyHorizon: Float64 = 0.48
+    @State var localSubjectEv: Float64 = 0.0
+    @State var brushModeActive: Bool = false
+    @State var brushToolIsBurn: Bool = false
+    @State var brushRadiusNorm: Float64 = 0.14
+    @State var brushStrengthEv: Float64 = 0.65
+    @State var brushStampCount: Int64 = 0
+    @State var brushCursorVisible: Bool = false
+    @State var brushCursorX: Float64 = 0.0
+    @State var brushCursorY: Float64 = 0.0
+    private var brushStamps: ArrayList<Float32> = ArrayList<Float32>()
+    private var lastBrushNormX: Float64 = -10.0
+    private var lastBrushNormY: Float64 = -10.0
+
     // Print mirrors
     @State var printStockId: String = "kodak_portra_endura"
     @State var scanFilm: Bool = false
@@ -196,11 +223,22 @@ class EntryView {
     @State var distributedOnline: Bool = false
     @State var knockShareReady: Bool = false
     @State var knockShareStatus: String = "正在初始化鸿蒙碰一碰递胶卷..."
+    @State var liveCapsuleStatus: String = "正在检测鸿蒙实况窗通道..."
+    @State var continuationStatus: String = "跨端暗房接续已就绪 (onContinue)"
     @State var rollTitles: Array<String> = ["示例 #01"]
     @State var activeRollIndex: Int64 = 0
     @State var customRecipeCounter: Int64 = 1
 
-    // Pure-Cangjie Dual-Track Film Rangefinder Camera state
+    // Pure-Cangjie Dual-Track Film Rangefinder Camera & About Modal state
+    private let aboutSwiperController: SwiperController = SwiperController()
+    @State var aboutModalOpen: Bool = false
+    @State var aboutPageIndex: Int64 = 0
+    @State var aboutOrbUris: Array<String> = []
+    @State var iconUris: Array<String> = []
+    @State var mascotFloatUp: Bool = false
+    @State var mascotBlink: Bool = false
+    @State var mascotOrbitDeg: Float32 = 0.0
+    private let aboutAnimEpoch = AtomicInt64(0)
     @State var cameraModalOpen: Bool = false
     @State var cameraPreviewPixelMap: Option<PixelMap> = Option<PixelMap>.None
     @State var hasCameraPreview: Bool = false
@@ -208,11 +246,26 @@ class EntryView {
     @State var cameraZoomRatio: Float64 = 1.0
     @State var cameraFrontMode: Bool = false
     @State var cameraShutterFlash: Bool = false
+    @State var cameraFramelineMode: Int64 = 0 // 0=35mm, 1=50mm, 2=XPAN 65:24
+
+    // Mechanical Ruler Dial gesture tracking (non-reactive for zero-overhead 120Hz drags)
+    private var dialDragStartX: Float64 = 0.0
+    private var dialDragStartVal: Float64 = 0.0
+    private var dialLastDetent: Int64 = 0
+    private var dialActiveId: String = ""
 
     // Export & Diagnostics state
-    @State var exportIsPng: Bool = false
+    @State var exportFormatMode: Int64 = 0 // 0=JPEG, 1=PNG, 2=16-bit TIFF Archive
+    @State var exportGalleryFrameMode: Int64 = 0 // 0=None, 1=White Gallery Mat, 2=Darkroom Obsidian Mat
     @State var exportQuality: Float64 = 96.0
     @State var exportKeepExif: Bool = true
+    @State var exportProgressPct: Float64 = 0.0
+    @State var exportStageText: String = ""
+    @State var filmSearchQuery: String = ""
+    @State var favoriteFilmIds: Array<String> = []
+    @State var totalFilmStockCount: Int64 = 34
+    @State var filmThumbGen: Int64 = 0
+    private var filmThumbs: HashMap<Int32, PixelMap> = HashMap<Int32, PixelMap>()
     @State var gpuSummary: String = "正在探测 Vulkan GPU..."
     @State var buildInfoText: String = ""
     @State var librawInfoText: String = ""
@@ -234,6 +287,7 @@ class EntryView {
         this.librawInfoText = getLibRawVersion()
         initPersistenceAndSync()
         armKnockShareIfAvailable()
+        probeLiveCapsuleAndRegisterContinuation()
         bootstrapEngine()
     }
 
@@ -244,11 +298,119 @@ class EntryView {
         releasePixelMap(cameraPreviewPixelMap)
         cameraPreviewPixelMap = Option<PixelMap>.None
         AppContextHolder.setIncomingPhotoListener(Option<(String) -> Unit>.None)
+        AppContextHolder.setQuickActionListener(Option<(String, String) -> Unit>.None)
+        AppContextHolder.setContinuationProvider(Option<() -> ContinuationSnapshot>.None)
         releasePixelMap(renderedPixelMap)
         releasePixelMap(originalPixelMap)
         renderedPixelMap = Option<PixelMap>.None
         originalPixelMap = Option<PixelMap>.None
+        for ((_, tpm) in filmThumbs) {
+            try { tpm.release() } catch (_: Exception) {}
+        }
+        filmThumbs.clear()
         scheduler.shutdown()
+    }
+
+    private func probeLiveCapsuleAndRegisterContinuation(): Unit {
+        this.liveCapsule.probeCapabilities({ status: String =>
+            launch {
+                this.liveCapsuleStatus = status
+            }
+        })
+        AppContextHolder.setContinuationProvider(Some({ =>
+            let isDemo = if (this.activeRollIndex >= 0 && this.activeRollIndex < this.photoRoll.size) {
+                this.photoRoll[this.activeRollIndex].isDemo
+            } else {
+                true
+            }
+            let srcUri = if (this.activeRollIndex >= 0 && this.activeRollIndex < this.photoRoll.size) {
+                this.photoRoll[this.activeRollIndex].uri
+            } else {
+                ""
+            }
+            return ContinuationSnapshot(
+                this.params.serializeRecipe(),
+                this.activeTab,
+                this.localSkyEv,
+                this.localSkyHorizon,
+                this.localSubjectEv,
+                srcUri,
+                isDemo
+            )
+        }))
+    }
+
+    private func saveContinuationSnapshotManual(): Unit {
+        triggerHapticTick(10)
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                spawn {
+                    let (ok, info) = AppContextHolder.saveContinuationSnapshot(ctx)
+                    launch {
+                        if (ok) {
+                            this.continuationStatus = "已写入分布式接续快照 · MatePad / PC 可直接流转"
+                            this.showToast("跨端暗房快照已保存至 distributedfiles")
+                        } else {
+                            this.continuationStatus = "保存接续快照失败: ${info}"
+                            this.showToast("接续快照保存失败: ${info}")
+                        }
+                    }
+                }
+            case None => ()
+        }
+    }
+
+    private func restoreFromDistributedContinuation(): Unit {
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                spawn {
+                    let snapOpt = AppContextHolder.loadContinuationSnapshot(ctx)
+                    launch {
+                        match (snapOpt) {
+                            case Some(snap) =>
+                                triggerHapticTick(14)
+                                let restored = FilmParams.deserializeRecipe(snap.recipeText)
+                                restored.inputColorSpace = this.params.inputColorSpace
+                                restored.inputCctfDecoding = this.params.inputCctfDecoding
+                                restored.outputColorSpace = this.params.outputColorSpace
+                                this.params = restored
+                                this.syncUiStateFromParams()
+                                this.activeTab = snap.activeTab
+                                this.localSkyEv = snap.localSkyEv
+                                this.localSkyHorizon = snap.localSkyHorizon
+                                this.localSubjectEv = snap.localSubjectEv
+                                this.continuationStatus = "已从鸿蒙分布式快照无缝接续暗房"
+                                if (!snap.isDemo && !snap.sourceUri.isEmpty()) {
+                                    this.addAndOpenGalleryUri(snap.sourceUri)
+                                } else {
+                                    this.loadDemoSample()
+                                }
+                                this.showToast("已从鸿蒙设备无缝接续物理暗房")
+                            case None =>
+                                this.showToast("未找到分布式接续快照，请先保存或从另一设备发起流转")
+                        }
+                    }
+                }
+            case None => ()
+        }
+    }
+
+    private func handleQuickAction(action: String, arg: String): Unit {
+        if (action == "continue_restore") {
+            this.restoreFromDistributedContinuation()
+        } else if (action == "camera") {
+            this.openRangefinderCamera(front: false)
+        } else if (action == "import_raw") {
+            this.pickRawPhoto()
+        } else if (action == "film") {
+            let targetId = if (arg.isEmpty()) { "kodak_portra_400" } else { arg }
+            match (StockCatalog.findFilm(targetId)) {
+                case Some(s) =>
+                    this.selectFilmStock(s)
+                    this.showToast("快捷直达 · 已装入 ${s.displayName}")
+                case None => ()
+            }
+        }
     }
 
     private func armKnockShareIfAvailable(): Unit {
@@ -288,14 +450,16 @@ class EntryView {
                 this.rollTitles = ["示例 #01"]
                 this.activeRollIndex = 0
 
-                // Load local & HarmonyOS Distributed KV recipes in background
+                // Load local & HarmonyOS Distributed KV recipes + favorite films in background
                 spawn {
+                    let savedFavs = DarkroomStore.loadFavoriteFilms(ctx)
                     let localCustom = DarkroomStore.loadCustomRecipesLocal(ctx)
                     let okKv = this.distributedSync.initialize(ctx)
                     let synced = if (okKv) { this.distributedSync.loadAllSyncedRecipes() } else { Array<FilmRecipe>() }
                     let merged = this.mergeRecipes(localCustom, synced)
                     let statusStr = this.distributedSync.statusSummary
                     launch {
+                        this.favoriteFilmIds = savedFavs
                         this.allRecipes = merged
                         this.distributedOnline = okKv
                         this.distributedSyncStatus = statusStr
@@ -443,6 +607,22 @@ class EntryView {
         match (AppContextHolder.getContext()) {
             case Some(ctx) =>
                 spawn {
+                    // Extract 4 studio-grade HDC crystal aurora SVG mascots + 8 vector darkroom icons
+                    let orbUris = ResourceSync.ensureAboutOrbUris(ctx)
+                    let darkIcons = ResourceSync.ensureDarkroomIconUris(ctx)
+                    launch {
+                        this.aboutOrbUris = orbUris
+                        this.iconUris = darkIcons
+                    }
+                    // Build calibrated filmstrip canister thumbnails immediately from bundled hero photograph (DSC08599)
+                    match (ResourceSync.ensureFilmstripHeroPath(ctx)) {
+                        case Some(heroPath) =>
+                            let (heroRgba, hw, hh) = decodePathToRgba8(heroPath, UInt32(640))
+                            if (heroRgba.size > 0 && hw > 0 && hh > 0) {
+                                this.rebuildFilmstripThumbsAsync(heroRgba, hw, hh, true)
+                            }
+                        case None => ()
+                    }
                     let (okSync, dirOrErr) = ResourceSync.ensureEngineResources(ctx, { _: Int64, _: Int64, msg: String =>
                         launch {
                             this.bootStatus = msg
@@ -466,7 +646,9 @@ class EntryView {
                             "Vulkan 不可用: ${vk.errorMessage}"
                         }
                         let bInfo = this.scheduler.getBuildInfo()
+                        let filmCount = Int64(StockCatalog.getFilmStocks().size)
                         launch {
+                            this.totalFilmStockCount = filmCount
                             this.gpuSummary = summary
                             this.buildInfoText = bInfo
                             this.isBootstrapping = false
@@ -478,11 +660,26 @@ class EntryView {
                                         this.addAndOpenGalleryUri(incomingUri)
                                     }
                                 }))
-                                match (AppContextHolder.consumePendingIncomingPhotoUri()) {
-                                    case Some(uri) =>
-                                        this.addAndOpenGalleryUri(uri)
+                                AppContextHolder.setQuickActionListener(Some({ act: String, arg: String =>
+                                    launch {
+                                        this.handleQuickAction(act, arg)
+                                    }
+                                }))
+                                match (AppContextHolder.consumePendingQuickAction()) {
+                                    case Some((act, arg)) =>
+                                        if (act == "continue_restore") {
+                                            this.restoreFromDistributedContinuation()
+                                        } else {
+                                            this.loadDemoSample()
+                                            this.handleQuickAction(act, arg)
+                                        }
                                     case None =>
-                                        this.loadDemoSample()
+                                        match (AppContextHolder.consumePendingIncomingPhotoUri()) {
+                                            case Some(uri) =>
+                                                this.addAndOpenGalleryUri(uri)
+                                            case None =>
+                                                this.loadDemoSample()
+                                        }
                                 }
                             }
                         }
@@ -494,11 +691,59 @@ class EntryView {
         }
     }
 
+    private func getFilmThumbForStock(stock: StockOption): Option<PixelMap> {
+        // Touch filmThumbGen so ArkUI tracks cache refreshes without resetting Scroll position
+        if (this.filmThumbGen <= 0) {
+            return None
+        }
+        let style = StockCatalog.thumbStyleForStock(stock)
+        return this.filmThumbs.get(style)
+    }
+
+    private func rebuildFilmstripThumbsAsync(srcRgba: Array<UInt8>, srcW: UInt32, srcH: UInt32, isP3: Bool): Unit {
+        if (srcRgba.size == 0 || srcW == 0 || srcH == 0) {
+            return
+        }
+        spawn {
+            let nextMap = HashMap<Int32, PixelMap>()
+            let styles: Array<Int32> = [1, 2, 3, 4, 5, 6, 7, 8]
+            for (st in styles) {
+                let thumbBytes = renderFilmThumbRgba8(srcRgba, srcW, srcH, st, UInt32(192), UInt32(128))
+                if (thumbBytes.size > 0) {
+                    match (MediaBridge.createDisplayPixelMap(thumbBytes, UInt32(192), UInt32(128), isDisplayP3: isP3)) {
+                        case Some(pm) => nextMap[st] = pm
+                        case None => ()
+                    }
+                }
+            }
+            launch {
+                let oldThumbs = ArrayList<PixelMap>()
+                for ((_, pm) in this.filmThumbs) {
+                    oldThumbs.add(pm)
+                }
+                this.filmThumbs = nextMap
+                this.filmThumbGen += 1
+                if (oldThumbs.size > 0) {
+                    spawn {
+                        sleep(Duration.millisecond * 200)
+                        for (pm in oldThumbs) {
+                            try { pm.release() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func applyOpenedPhoto(res: DecodedPhotoResult, isDemo: Bool): Unit {
         let origPm = if (res.ok) {
             MediaBridge.createDisplayPixelMap(res.origRgba, res.width, res.height, isDisplayP3: res.origIsDisplayP3)
         } else {
             Option<PixelMap>.None
+        }
+        // Only fall back to opened photo for filmstrip thumbs if bundled hero photo failed to load
+        if (res.ok && this.filmThumbGen == 0) {
+            this.rebuildFilmstripThumbsAsync(res.origRgba, res.width, res.height, res.origIsDisplayP3)
         }
         launch {
             if (res.ok) {
@@ -552,7 +797,129 @@ class EntryView {
         }
     }
 
+    private func resetLocalExposureState(reapply: Bool): Unit {
+        this.localSkyEv = 0.0
+        this.localSkyHorizon = 0.48
+        this.localSubjectEv = 0.0
+        this.brushStamps.clear()
+        this.brushStampCount = 0
+        this.brushModeActive = false
+        this.brushCursorVisible = false
+        this.localExpActive = false
+        if (reapply) {
+            triggerLocalExposureRender()
+        }
+    }
+
+    private func triggerLocalExposureRender(): Unit {
+        let active = (this.localSkyEv > 0.02 || this.localSkyEv < -0.02) ||
+            (this.localSubjectEv > 0.02 || this.localSubjectEv < -0.02) ||
+            (this.brushStampCount > 0)
+        this.localExpActive = active
+        this.isRendering = true
+        this.errorMessage = ""
+        let stampsArr = this.brushStamps.toArray()
+        let count = UInt32(this.brushStampCount)
+        this.scheduler.applyLocalExposureAsync(
+            this.params,
+            Float32(this.localSkyEv),
+            Float32(this.localSkyHorizon),
+            Float32(this.localSubjectEv),
+            0.5,
+            0.5,
+            stampsArr,
+            count,
+            { upd: RenderUpdate => this.handleRenderUpdate(upd) },
+            { err: String =>
+                launch {
+                    this.isRendering = false
+                    this.errorMessage = err
+                }
+            }
+        )
+    }
+
+    private func applyLocalExpPreset(preset: String): Unit {
+        triggerHapticTick(10)
+        if (preset == "off") {
+            this.resetLocalExposureState(true)
+            this.showToast("已关闭物理局部加减光，恢复原始曝光")
+        } else if (preset == "sky_gnd") {
+            this.localSkyEv = -1.2
+            this.localSkyHorizon = 0.48
+            this.showToast("天空渐变减光 -1.2 EV (线性光乳剂前压暗)")
+            this.triggerLocalExposureRender()
+        } else if (preset == "subject_pop") {
+            this.localSkyEv = -0.5
+            this.localSkyHorizon = 0.44
+            this.localSubjectEv = 0.7
+            this.showToast("主体聚光 +0.7 EV · 天空微压 -0.5 EV")
+            this.triggerLocalExposureRender()
+        } else if (preset == "brush") {
+            this.brushModeActive = !this.brushModeActive
+            if (this.brushModeActive) {
+                this.splitWipeMode = false
+                this.showBefore = false
+                this.resetZoom()
+                this.showToast("遮光笔已激活：直接在上方画面涂抹加减光")
+            } else {
+                this.brushCursorVisible = false
+                this.showToast("已退出遮光笔模式")
+            }
+        }
+    }
+
+    private func clearBrushStrokes(): Unit {
+        triggerHapticTick(8)
+        this.brushStamps.clear()
+        this.brushStampCount = 0
+        this.showToast("已清除暗房遮光笔触")
+        this.triggerLocalExposureRender()
+    }
+
+    private func addBrushStampAtCanvasVp(vx: Float64, vy: Float64): Unit {
+        if (this.canvasWidthVp <= 10.0 || this.canvasHeightVp <= 10.0 || this.brushStamps.size >= 512) {
+            return
+        }
+        // Account for ImageFit.Contain letterboxing so brush stamps align precisely with image pixels
+        let srcW = if (this.currentSourceWidth > 0) { Float64(this.currentSourceWidth) } else { 1280.0 }
+        let srcH = if (this.currentSourceHeight > 0) { Float64(this.currentSourceHeight) } else { 800.0 }
+        let srcAspect = srcW / srcH
+        let boxAspect = this.canvasWidthVp / this.canvasHeightVp
+        var imgW = this.canvasWidthVp
+        var imgH = this.canvasHeightVp
+        var offX = 0.0
+        var offY = 0.0
+        if (srcAspect > boxAspect) {
+            imgH = this.canvasWidthVp / srcAspect
+            offY = (this.canvasHeightVp - imgH) * 0.5
+        } else {
+            imgW = this.canvasHeightVp * srcAspect
+            offX = (this.canvasWidthVp - imgW) * 0.5
+        }
+        // Convert touch coordinates inside the center gesture surface into outer canvas coordinates
+        let cx = this.touchSurfOffsetX + vx
+        let cy = this.touchSurfOffsetY + vy
+        let nx = clampF64((cx - offX) / imgW, 0.0, 1.0)
+        let ny = clampF64((cy - offY) / imgH, 0.0, 1.0)
+        let dx = nx - this.lastBrushNormX
+        let dy = ny - this.lastBrushNormY
+        if (dx * dx + dy * dy < 0.0012) {
+            return
+        }
+        this.lastBrushNormX = nx
+        this.lastBrushNormY = ny
+        let evDelta = if (this.brushToolIsBurn) { -this.brushStrengthEv } else { this.brushStrengthEv }
+        this.brushStamps.add(Float32(nx))
+        this.brushStamps.add(Float32(ny))
+        this.brushStamps.add(Float32(this.brushRadiusNorm))
+        this.brushStamps.add(Float32(evDelta))
+        this.brushStampCount = Int64(this.brushStamps.size / 4)
+        this.localExpActive = true
+    }
+
     private func loadDemoSample(): Unit {
+        this.resetLocalExposureState(false)
         this.isRendering = true
         this.errorMessage = ""
         this.scheduler.openSampleAsync(
@@ -569,6 +936,7 @@ class EntryView {
     }
 
     private func openGalleryUri(uri: String): Unit {
+        this.resetLocalExposureState(false)
         this.isRendering = true
         this.errorMessage = ""
         this.showToast("正在解码照片 / RAW 并检测色域与 EXIF...")
@@ -1218,6 +1586,12 @@ class EntryView {
         )
     }
 
+    private func cancelActiveExport(): Unit {
+        triggerHapticTick(10)
+        this.exportStageText = "正在中断 Vulkan 冲印节点..."
+        this.scheduler.cancelActiveExport()
+    }
+
     private func exportFullToGallery(): Unit {
         if (this.isExporting) {
             return
@@ -1226,44 +1600,293 @@ class EntryView {
         match (AppContextHolder.getContext()) {
             case Some(ctx) =>
                 this.isExporting = true
+                this.exportProgressPct = 4.0
+                this.exportStageText = if (this.exportFormatMode == 2) {
+                    "正在启动 16-bit 无损全分辨率冲印..."
+                } else {
+                    "正在启动全分辨率暗房冲印 (FULL)..."
+                }
                 this.errorMessage = ""
-                this.showToast("正在渲染全分辨率成品 (FULL)...")
-                this.params.exportFormat = if (this.exportIsPng) { "image/png" } else { "image/jpeg" }
+                let mode = this.exportFormatMode
+                this.params.exportFormat = if (mode == 2) {
+                    "image/tiff"
+                } else if (mode == 1) {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                }
                 this.params.exportQuality = UInt8(Int64(this.exportQuality))
                 this.params.exportKeepExif = this.exportKeepExif
-                let ext = if (this.exportIsPng) { "png" } else { "jpg" }
+                let ext = if (mode == 2) { "tiff" } else if (mode == 1) { "png" } else { "jpg" }
                 let ts = DateTime.now().toUnixTimeStamp().toSeconds()
                 let sandboxOut = "${ctx.filesDir}/spektralab_export_${ts}.${ext}"
                 let snapshot = this.params.clone()
-                let isPngFlag = this.exportIsPng
                 let exifDt = this.currentExifDate
                 let filmName = this.filmStockName
+                let frameMode = this.exportGalleryFrameMode
+                let exifCaption = this.exifSummaryText
+                let outIsP3 = this.outputDisplayP3
+                let qualU8 = UInt8(Int64(this.exportQuality))
+                let framedOut = "${ctx.filesDir}/spektralab_framed_${ts}.jpg"
+                this.liveCapsule.startDeveloping("暗房全分辨率冲印", "${filmName} · 81 波长光谱显影中", 8)
 
-                this.scheduler.exportFullToSandboxAsync(snapshot, sandboxOut, exifDt, filmName, { ok: Bool, msg: String, w: UInt32, h: UInt32, ms: Float64 =>
-                    if (!ok) {
+                this.scheduler.exportFullToSandboxAsync(
+                    snapshot,
+                    sandboxOut,
+                    exifDt,
+                    filmName,
+                    { stageStr: String, pct: Float64 =>
+                        this.liveCapsule.updateDeveloping("暗房全分辨率冲印", stageStr, Int64(pct))
                         launch {
-                            this.isExporting = false
-                            this.errorMessage = "导出渲染失败: ${msg}"
+                            if (this.isExporting) {
+                                this.exportStageText = stageStr
+                                this.exportProgressPct = pct
+                            }
                         }
-                        return
-                    }
-                    launch {
-                        this.showToast("渲染完成 (${w}×${h}, ${formatFixed1(ms)}ms)")
-                        MediaBridge.saveSandboxImageToGallery(ctx, sandboxOut, isPngFlag, { savedOk: Bool, saveMsg: String =>
+                    },
+                    { ok: Bool, msg: String, w: UInt32, h: UInt32, ms: Float64 =>
+                        if (!ok) {
+                            this.liveCapsule.finishDeveloping("暗房冲印已终止", msg)
                             launch {
                                 this.isExporting = false
-                                if (savedOk) {
-                                    triggerHapticTick(18)
-                                    this.showToast("${saveMsg} (${w}×${h})")
+                                this.exportProgressPct = 0.0
+                                if (msg.contains("取消")) {
+                                    this.showToast("已中止全分辨率冲印")
                                 } else {
-                                    this.showToast(saveMsg)
+                                    this.errorMessage = "导出渲染失败: ${msg}"
                                 }
                             }
-                        })
+                            return
+                        }
+                        if (mode != 2 && frameMode > 0) {
+                            launch {
+                                this.exportStageText = "正在排版画廊装裱相框与 EXIF 铭牌..."
+                                this.exportProgressPct = 96.0
+                            }
+                            let (okFrame, errFrame) = composeGalleryFrameJpeg(
+                                sandboxOut, framedOut, Int32(frameMode), filmName, exifCaption, qualU8, outIsP3
+                            )
+                            if (!okFrame) {
+                                launch {
+                                    this.isExporting = false
+                                    this.exportProgressPct = 0.0
+                                    this.errorMessage = "画廊相框装裱失败: ${errFrame}"
+                                }
+                                return
+                            }
+                            launch {
+                                this.exportStageText = "画廊装裱完成 · 正在保存至系统相册..."
+                                this.exportProgressPct = 100.0
+                                MediaBridge.saveSandboxImageToGallery(ctx, framedOut, false, { savedOk: Bool, saveMsg: String =>
+                                    launch {
+                                        this.isExporting = false
+                                        this.exportProgressPct = 0.0
+                                        if (savedOk) {
+                                            triggerHapticTick(18)
+                                            this.showToast("${saveMsg} · 含画廊装裱相框")
+                                        } else {
+                                            this.showToast(saveMsg)
+                                        }
+                                    }
+                                })
+                            }
+                            return
+                        }
+                        launch {
+                            this.liveCapsule.finishDeveloping("暗房显影完成", "${filmName} · ${w}×${h} 已就绪")
+                            this.exportStageText = "渲染完成 (${w}×${h}, ${formatFixed1(ms)}ms) · 正在保存..."
+                            this.exportProgressPct = 100.0
+                            if (mode == 2) {
+                                let suggestedName = "SpektraLab_${this.filmStockId}_${ts}_16bit.tiff"
+                                MediaBridge.saveSandboxFileViaDocumentPicker(ctx, sandboxOut, suggestedName, { savedOk: Bool, saveMsg: String =>
+                                    launch {
+                                        this.isExporting = false
+                                        this.exportProgressPct = 0.0
+                                        if (savedOk) {
+                                            triggerHapticTick(18)
+                                            this.showToast("${saveMsg} (${w}×${h})")
+                                        } else {
+                                            this.showToast(saveMsg)
+                                        }
+                                    }
+                                })
+                            } else {
+                                MediaBridge.saveSandboxImageToGallery(ctx, sandboxOut, mode == 1, { savedOk: Bool, saveMsg: String =>
+                                    launch {
+                                        this.isExporting = false
+                                        this.exportProgressPct = 0.0
+                                        if (savedOk) {
+                                            triggerHapticTick(18)
+                                            this.showToast("${saveMsg} (${w}×${h})")
+                                        } else {
+                                            this.showToast(saveMsg)
+                                        }
+                                    }
+                                })
+                            }
+                        }
                     }
-                })
+                )
             case None =>
                 this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func exportEntireRollToGallery(): Unit {
+        if (this.isExporting || this.photoRoll.size == 0) {
+            return
+        }
+        triggerHapticTick(12)
+        // Persist current frame params into roll before batch developing
+        if (this.activeRollIndex >= 0 && this.activeRollIndex < this.photoRoll.size) {
+            this.photoRoll[this.activeRollIndex].params = this.params.clone()
+        }
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                let rollSnap = this.photoRoll.toArray()
+                let isPngBatch = (this.exportFormatMode == 1)
+                let outDir = "${ctx.filesDir}"
+                this.isExporting = true
+                this.exportProgressPct = 2.0
+                this.exportStageText = "正在准备整卷 ${rollSnap.size} 帧全分辨率冲印..."
+                this.errorMessage = ""
+                this.liveCapsule.startDeveloping("暗房显影罐 · 整卷冲印", "共 ${rollSnap.size} 帧 · 准备显影", 5)
+
+                this.scheduler.exportRollBatchToSandboxAsync(
+                    rollSnap,
+                    outDir,
+                    isPngBatch,
+                    { stageStr: String, pct: Float64 =>
+                        this.liveCapsule.updateDeveloping("暗房显影罐 · 整卷冲印", stageStr, Int64(pct))
+                        launch {
+                            if (this.isExporting) {
+                                this.exportStageText = stageStr
+                                this.exportProgressPct = pct
+                            }
+                        }
+                    },
+                    { ok: Bool, msg: String, paths: Array<String> =>
+                        this.liveCapsule.finishDeveloping("整卷暗房冲印完成", if (ok) { "已完成 ${paths.size} 帧全分辨率显影" } else { msg })
+                        launch {
+                            if (!ok || paths.size == 0) {
+                                this.isExporting = false
+                                this.exportProgressPct = 0.0
+                                this.showToast(msg)
+                                // Restore currently active roll frame back into session
+                                this.reloadCurrentActiveRollFrame()
+                                return
+                            }
+                            this.exportStageText = "整卷 ${paths.size} 张冲印完成 · 请确认写入系统相册..."
+                            this.exportProgressPct = 100.0
+                            MediaBridge.saveSandboxImagesBatchToGallery(ctx, paths, isPngBatch, { savedOk: Bool, saveMsg: String =>
+                                launch {
+                                    this.isExporting = false
+                                    this.exportProgressPct = 0.0
+                                    if (savedOk) {
+                                        triggerHapticTick(18)
+                                    }
+                                    this.showToast(saveMsg)
+                                    this.reloadCurrentActiveRollFrame()
+                                }
+                            })
+                        }
+                    }
+                )
+            case None =>
+                this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func exportContactSheetToGallery(): Unit {
+        if (this.isExporting || this.photoRoll.size == 0) {
+            return
+        }
+        triggerHapticTick(12)
+        if (this.activeRollIndex >= 0 && this.activeRollIndex < this.photoRoll.size) {
+            this.photoRoll[this.activeRollIndex].params = this.params.clone()
+        }
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                let rollSnap = this.photoRoll.toArray()
+                let outDir = "${ctx.filesDir}"
+                let ts = DateTime.now().toUnixTimeStamp().toSeconds()
+                let sheetOut = "${outDir}/spektralab_contact_sheet_${ts}.jpg"
+                let hdrTitle = "SPEKTRALAB HARMONY  ·  ${this.filmStockName}"
+                let rebateText = "${this.filmStockName.toAsciiUpper()}  5063"
+                let outIsP3 = this.outputDisplayP3
+                this.isExporting = true
+                this.exportProgressPct = 3.0
+                this.exportStageText = "正在冲印整卷 ${rollSnap.size} 帧以拼合 35mm 暗房联系表..."
+                this.errorMessage = ""
+
+                this.scheduler.exportRollBatchToSandboxAsync(
+                    rollSnap,
+                    outDir,
+                    false,
+                    { stageStr: String, pct: Float64 =>
+                        launch {
+                            if (this.isExporting) {
+                                this.exportStageText = stageStr
+                                this.exportProgressPct = pct * 0.85
+                            }
+                        }
+                    },
+                    { ok: Bool, msg: String, paths: Array<String> =>
+                        if (!ok || paths.size == 0) {
+                            launch {
+                                this.isExporting = false
+                                this.exportProgressPct = 0.0
+                                this.showToast(msg)
+                                this.reloadCurrentActiveRollFrame()
+                            }
+                            return
+                        }
+                        launch {
+                            this.exportStageText = "正在排版 35mm 齿孔联系表 (${paths.size} 帧)..."
+                            this.exportProgressPct = 92.0
+                        }
+                        let (okSheet, errSheet) = composeContactSheetJpeg(
+                            paths, sheetOut, hdrTitle, rebateText, UInt8(95), outIsP3
+                        )
+                        launch {
+                            if (!okSheet) {
+                                this.isExporting = false
+                                this.exportProgressPct = 0.0
+                                this.errorMessage = "联系表排版失败: ${errSheet}"
+                                this.reloadCurrentActiveRollFrame()
+                                return
+                            }
+                            this.exportStageText = "35mm 暗房联系表已生成 · 正在保存至相册..."
+                            this.exportProgressPct = 100.0
+                            MediaBridge.saveSandboxImageToGallery(ctx, sheetOut, false, { savedOk: Bool, saveMsg: String =>
+                                launch {
+                                    this.isExporting = false
+                                    this.exportProgressPct = 0.0
+                                    if (savedOk) {
+                                        triggerHapticTick(18)
+                                        this.showToast("35mm 暗房联系表 (${paths.size} 帧) ${saveMsg}")
+                                    } else {
+                                        this.showToast(saveMsg)
+                                    }
+                                    this.reloadCurrentActiveRollFrame()
+                                }
+                            })
+                        }
+                    }
+                )
+            case None =>
+                this.errorMessage = "未获取到应用上下文"
+        }
+    }
+
+    private func reloadCurrentActiveRollFrame(): Unit {
+        if (this.activeRollIndex >= 0 && this.activeRollIndex < this.photoRoll.size) {
+            let cur = this.photoRoll[this.activeRollIndex]
+            if (cur.isDemo) {
+                loadDemoSample()
+            } else {
+                openGalleryUri(cur.uri)
+            }
         }
     }
 
@@ -1330,6 +1953,34 @@ class EntryView {
         }
         let touches = evt.touches
         if (touches.size == 0) {
+            return
+        }
+
+        // Phase 2.1-B: Darkroom physical Dodge & Burn brush mode on canvas
+        if (this.brushModeActive && touches.size == 1) {
+            let t0 = touches[0]
+            match (evt.eventType) {
+                case TouchType.Down =>
+                    this.lastBrushNormX = -10.0
+                    this.lastBrushNormY = -10.0
+                    this.brushCursorX = t0.x
+                    this.brushCursorY = t0.y
+                    this.brushCursorVisible = true
+                    triggerHapticTick(5)
+                    this.addBrushStampAtCanvasVp(t0.x, t0.y)
+                case TouchType.Move =>
+                    this.brushCursorX = t0.x
+                    this.brushCursorY = t0.y
+                    this.brushCursorVisible = true
+                    this.addBrushStampAtCanvasVp(t0.x, t0.y)
+                case TouchType.Up =>
+                    this.brushCursorVisible = false
+                    triggerHapticTick(8)
+                    this.triggerLocalExposureRender()
+                case TouchType.Cancel =>
+                    this.brushCursorVisible = false
+                case _ => ()
+            }
             return
         }
 
@@ -1438,87 +2089,384 @@ class EntryView {
         }
     }
 
-    private func filteredFilms(): Array<StockOption> {
-        let all = StockCatalog.getFilmStocks()
-        if (this.selectedCategory == "全部") {
-            return all
-        }
-        let list = ArrayList<StockOption>()
-        for (s in all) {
-            if (s.category == this.selectedCategory) {
-                list.add(s)
+    private func isFavoriteFilm(stockId: String): Bool {
+        for (id in this.favoriteFilmIds) {
+            if (id == stockId) {
+                return true
             }
         }
-        return list.toArray()
+        return false
+    }
+
+    private func toggleFavoriteFilm(stockId: String): Unit {
+        triggerHapticTick(8)
+        let next = ArrayList<String>()
+        var existed = false
+        for (id in this.favoriteFilmIds) {
+            if (id == stockId) {
+                existed = true
+            } else {
+                next.add(id)
+            }
+        }
+        if (!existed) {
+            next.add(stockId)
+        }
+        let arr = next.toArray()
+        this.favoriteFilmIds = arr
+        match (AppContextHolder.getContext()) {
+            case Some(ctx) =>
+                spawn {
+                    DarkroomStore.saveFavoriteFilms(ctx, arr)
+                }
+            case None => ()
+        }
+        this.showToast(if (existed) { "已取消收藏胶片" } else { "已收藏并置顶胶片 ★" })
+    }
+
+    private func filteredFilms(): Array<StockOption> {
+        return StockCatalog.filterFilms(this.selectedCategory, this.filmSearchQuery, this.favoriteFilmIds)
+    }
+
+    // Phase 2.1-D: Tactile Mechanical Camera Ruler Dial dispatcher (Leica/Hasselblad knurled wheel)
+    private func applyDialValue(dialId: String, val: Float64, immediate: Bool): Unit {
+        if (dialId == "ev") {
+            this.exposureEv = val
+            this.params.exposureCompensationEv = val
+        } else if (dialId == "gamma") {
+            this.densityGamma = val
+            this.params.densityCurveGamma = val
+        } else if (dialId == "print_exp") {
+            this.printExposure = val
+            this.params.printExposure = val
+        } else if (dialId == "y_shift") {
+            this.yFilterShift = val
+            this.params.yFilterShift = val
+        } else if (dialId == "m_shift") {
+            this.mFilterShift = val
+            this.params.mFilterShift = val
+        }
+        this.triggerRender(immediate)
+    }
+
+    private func getDialValue(dialId: String): Float64 {
+        if (dialId == "ev") { return this.exposureEv }
+        if (dialId == "gamma") { return this.densityGamma }
+        if (dialId == "print_exp") { return this.printExposure }
+        if (dialId == "y_shift") { return this.yFilterShift }
+        if (dialId == "m_shift") { return this.mFilterShift }
+        return 0.0
+    }
+
+    private func nudgeDial(dialId: String, delta: Float64, minVal: Float64, maxVal: Float64, stepVal: Float64): Unit {
+        triggerHapticTick(6)
+        this.recordUndoPoint()
+        let cur = this.getDialValue(dialId)
+        let snapped = Float64(Int64((clampF64(cur + delta, minVal, maxVal) / stepVal) + (if (cur + delta >= 0.0) { 0.5 } else { -0.5 }))) * stepVal
+        this.applyDialValue(dialId, clampF64(snapped, minVal, maxVal), true)
+    }
+
+    private func resetDialToDefault(dialId: String, defaultVal: Float64): Unit {
+        triggerHapticTick(10)
+        this.recordUndoPoint()
+        this.applyDialValue(dialId, defaultVal, true)
+    }
+
+    private func handleDialTouch(
+        dialId: String,
+        minVal: Float64,
+        maxVal: Float64,
+        stepVal: Float64,
+        evt: TouchEvent
+    ): Unit {
+        let touches = evt.touches
+        if (touches.size == 0) {
+            return
+        }
+        let t0 = touches[0]
+        match (evt.eventType) {
+            case TouchType.Down =>
+                this.dialActiveId = dialId
+                this.dialDragStartX = t0.x
+                this.dialDragStartVal = this.getDialValue(dialId)
+                this.dialLastDetent = Int64(this.dialDragStartVal / stepVal)
+                this.recordUndoPoint()
+            case TouchType.Move =>
+                if (this.dialActiveId != dialId) {
+                    return
+                }
+                let span = maxVal - minVal
+                // 240 vp horizontal travel spans the full dial range with smooth micro-detents
+                let rawVal = this.dialDragStartVal + ((t0.x - this.dialDragStartX) / 240.0) * span
+                let clamped = clampF64(rawVal, minVal, maxVal)
+                let detentIdx = Int64((clamped / stepVal) + (if (clamped >= 0.0) { 0.5 } else { -0.5 }))
+                let snapped = clampF64(Float64(detentIdx) * stepVal, minVal, maxVal)
+                if (detentIdx != this.dialLastDetent) {
+                    this.dialLastDetent = detentIdx
+                    triggerHapticTick(4)
+                    this.applyDialValue(dialId, snapped, false)
+                }
+            case TouchType.Up =>
+                if (this.dialActiveId == dialId) {
+                    this.dialActiveId = ""
+                    this.applyDialValue(dialId, this.getDialValue(dialId), true)
+                }
+            case TouchType.Cancel =>
+                this.dialActiveId = ""
+            case _ => ()
+        }
+    }
+
+    @Builder
+    func buildRulerDial(
+        dialId: String,
+        label: String,
+        valueText: String,
+        currentVal: Float64,
+        minVal: Float64,
+        maxVal: Float64,
+        stepVal: Float64,
+        defaultVal: Float64,
+        accentHex: UInt32
+    ) {
+        Column {
+            Row {
+                Text(label)
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                Row {
+                    Text(valueText)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(accentHex))
+                        .padding(left: 7, right: 7, top: 2, bottom: 2)
+                        .backgroundColor(Color(0xFF12151C))
+                        .borderRadius(6)
+                        .borderWidth(1)
+                        .borderColor(Color(0xFF282D38))
+                        .onClick({ _ => this.resetDialToDefault(dialId, defaultVal) })
+                }
+            }
+            .width(100.percent)
+            .justifyContent(FlexAlign.SpaceBetween)
+            .alignItems(VerticalAlign.Center)
+            .margin(bottom: 5)
+
+            // Machined gunmetal recessed gauge well with knurled tick ruler + center safelight needle
+            Row {
+                Column {
+                    Text("−")
+                        .fontSize(14)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                }
+                .width(28)
+                .height(34)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(HorizontalAlign.Center)
+                .backgroundColor(Color(0xFF151821))
+                .borderRadius(7)
+                .onClick({ _ => this.nudgeDial(dialId, -stepVal, minVal, maxVal, stepVal) })
+
+                Stack(alignContent: Alignment.Center) {
+                    // Sliding precision ruler ticks
+                    Row {
+                        ForEach(
+                            [-14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                            itemGenerator: { tickIdx: Int64, _: Int64 =>
+                                Column {}
+                                    .width(if (tickIdx % 5 == 0) { 2 } else { 1 })
+                                    .height(if (tickIdx % 5 == 0) { 17 } else if (tickIdx % 2 == 0) { 11 } else { 7 })
+                                    .borderRadius(1)
+                                    .backgroundColor(Color(if (tickIdx == 0) { accentHex } else if (tickIdx % 5 == 0) { 0xFFD1D5DB } else { 0xFF4B5563 }))
+                                    .margin(left: 3, right: 3)
+                            },
+                            keyGenerator: { tickIdx: Int64, _: Int64 => "${dialId}_t_${tickIdx}" }
+                        )
+                    }
+                    .height(22)
+                    .alignItems(VerticalAlign.Bottom)
+                    .translate(
+                        x: (-((currentVal - defaultVal) / (maxVal - minVal)) * 120.0).vp,
+                        y: 2.0.vp
+                    )
+
+                    // Fixed center glowing darkroom needle reticle
+                    Column {
+                        Column {}
+                            .width(5)
+                            .height(5)
+                            .borderRadius(3)
+                            .backgroundColor(Color(accentHex))
+                        Column {}
+                            .width(2)
+                            .height(23)
+                            .backgroundColor(Color(accentHex))
+                            .borderRadius(1)
+                            .margin(top: 1)
+                    }
+                    .alignItems(HorizontalAlign.Center)
+                }
+                .layoutWeight(1)
+                .height(34)
+                .margin(left: 6, right: 6)
+                .backgroundColor(Color(0xFF0A0C10))
+                .borderRadius(8)
+                .borderWidth(1)
+                .borderColor(Color(0xFF232732))
+                .clip(true)
+                .onTouch({ evt: TouchEvent => this.handleDialTouch(dialId, minVal, maxVal, stepVal, evt) })
+
+                Column {
+                    Text("+")
+                        .fontSize(14)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                }
+                .width(28)
+                .height(34)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(HorizontalAlign.Center)
+                .backgroundColor(Color(0xFF151821))
+                .borderRadius(7)
+                .onClick({ _ => this.nudgeDial(dialId, stepVal, minVal, maxVal, stepVal) })
+            }
+            .width(100.percent)
+            .alignItems(VerticalAlign.Center)
+        }
+        .width(100.percent)
+        .margin(bottom: 10)
     }
 
     @Builder
     func buildTopBar() {
         Row {
-            Column {
-                Row {
-                    Text("SPEKTRALAB")
-                        .fontSize(15)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(Color(DarkroomTheme.ACCENT))
-                    Text(if (this.outputDisplayP3) { "P3" } else { "sRGB" })
-                        .fontSize(9)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(Color(if (this.outputDisplayP3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_SECONDARY }))
-                        .backgroundColor(Color(if (this.outputDisplayP3) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_CARD }))
-                        .borderRadius(3)
-                        .padding(left: 5, right: 5, top: 1, bottom: 1)
-                        .margin(left: 5)
-                        .onClick({ _ => this.setOutputColorSpace(!this.outputDisplayP3) })
+            Row {
+                if (this.iconUris.size > 7 && !this.iconUris[7].isEmpty()) {
+                    Image(this.iconUris[7])
+                        .width(22)
+                        .height(22)
+                        .objectFit(ImageFit.Contain)
+                        .margin(right: 6)
+                        .onClick({ _ => this.openAboutModal() })
                 }
-                .alignItems(VerticalAlign.Center)
-                Text("HarmonyOS 2.0 · Cangjie")
-                    .fontSize(9)
-                    .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                Column {
+                    Row {
+                        Text("SPEKTRALAB")
+                            .fontSize(15)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(Color(DarkroomTheme.ACCENT))
+                            .onClick({ _ => this.openAboutModal() })
+                        Text(if (this.outputDisplayP3) { "P3" } else { "sRGB" })
+                            .fontSize(9)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(Color(if (this.outputDisplayP3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_SECONDARY }))
+                            .backgroundColor(Color(if (this.outputDisplayP3) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_CARD }))
+                            .borderRadius(3)
+                            .padding(left: 5, right: 5, top: 1, bottom: 1)
+                            .margin(left: 5)
+                            .onClick({ _ => this.setOutputColorSpace(!this.outputDisplayP3) })
+                    }
+                    .alignItems(VerticalAlign.Center)
+                    Text("HarmonyOS 2.1 · 纯仓颉 ⓘ")
+                        .fontSize(9)
+                        .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                        .onClick({ _ => this.openAboutModal() })
+                }
+                .alignItems(HorizontalAlign.Start)
             }
-            .alignItems(HorizontalAlign.Start)
+            .alignItems(VerticalAlign.Center)
 
             Row {
-                Button("撤销")
-                    .fontSize(11)
-                    .fontColor(Color(if (this.canUndo) { DarkroomTheme.TEXT_PRIMARY } else { DarkroomTheme.TEXT_MUTED }))
-                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
-                    .borderRadius(14)
-                    .height(30)
-                    .padding(left: 9, right: 9)
-                    .onClick({ _ => this.performUndo() })
+                // Machined circular Undo button with vector SVG icon
+                Column {
+                    if (this.iconUris.size > 0 && !this.iconUris[0].isEmpty()) {
+                        Image(this.iconUris[0])
+                            .width(15)
+                            .height(15)
+                            .opacity(if (this.canUndo) { 1.0 } else { 0.35 })
+                    } else {
+                        Text("↶").fontSize(12).fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    }
+                }
+                .width(30)
+                .height(30)
+                .borderRadius(15)
+                .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                .borderWidth(1)
+                .borderColor(Color(0xFF262A35))
+                .justifyContent(FlexAlign.Center)
+                .alignItems(HorizontalAlign.Center)
+                .onClick({ _ => this.performUndo() })
 
-                Button("重做")
-                    .fontSize(11)
-                    .fontColor(Color(if (this.canRedo) { DarkroomTheme.TEXT_PRIMARY } else { DarkroomTheme.TEXT_MUTED }))
-                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
-                    .borderRadius(14)
-                    .height(30)
-                    .padding(left: 9, right: 9)
-                    .margin(left: 4)
-                    .onClick({ _ => this.performRedo() })
+                // Machined circular Redo button with vector SVG icon
+                Column {
+                    if (this.iconUris.size > 1 && !this.iconUris[1].isEmpty()) {
+                        Image(this.iconUris[1])
+                            .width(15)
+                            .height(15)
+                            .opacity(if (this.canRedo) { 1.0 } else { 0.35 })
+                    } else {
+                        Text("↷").fontSize(12).fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    }
+                }
+                .width(30)
+                .height(30)
+                .borderRadius(15)
+                .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                .borderWidth(1)
+                .borderColor(Color(0xFF262A35))
+                .justifyContent(FlexAlign.Center)
+                .alignItems(HorizontalAlign.Center)
+                .margin(left: 5)
+                .onClick({ _ => this.performRedo() })
 
-                Button("导入")
-                    .fontSize(11)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
-                    .borderRadius(14)
-                    .height(30)
-                    .padding(left: 10, right: 10)
-                    .margin(left: 5)
-                    .onClick({ _ => this.pickPhoto() })
+                // Machined Import pill with vector SVG icon
+                Row {
+                    if (this.iconUris.size > 2 && !this.iconUris[2].isEmpty()) {
+                        Image(this.iconUris[2])
+                            .width(13)
+                            .height(13)
+                            .margin(right: 4)
+                    }
+                    Text("导入")
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                }
+                .height(30)
+                .padding(left: 9, right: 10)
+                .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                .borderRadius(15)
+                .borderWidth(1)
+                .borderColor(Color(0xFF262A35))
+                .alignItems(VerticalAlign.Center)
+                .margin(left: 6)
+                .onClick({ _ => this.pickPhoto() })
 
-                Button(if (this.isExporting) { "导出中" } else { "导出" })
-                    .fontSize(11)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Color(DarkroomTheme.BG_ROOT))
-                    .backgroundColor(Color(DarkroomTheme.ACCENT))
-                    .borderRadius(14)
-                    .height(30)
-                    .padding(left: 11, right: 11)
-                    .margin(left: 5)
-                    .onClick({ _ => this.exportFullToGallery() })
+                // Signature Amber Export pill with vector SVG icon
+                Row {
+                    if (this.iconUris.size > 3 && !this.iconUris[3].isEmpty()) {
+                        Image(this.iconUris[3])
+                            .width(13)
+                            .height(13)
+                            .margin(right: 4)
+                    }
+                    Text(if (this.isExporting) { "导出中" } else { "导出" })
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.BG_ROOT))
+                }
+                .height(30)
+                .padding(left: 10, right: 11)
+                .backgroundColor(Color(DarkroomTheme.ACCENT))
+                .borderRadius(15)
+                .alignItems(VerticalAlign.Center)
+                .margin(left: 6)
+                .onClick({ _ => this.exportFullToGallery() })
             }
+            .alignItems(VerticalAlign.Center)
         }
         .width(100.percent)
         .padding(left: 14, right: 14, top: this.topInsetVp + 6.0, bottom: 8.0)
@@ -1535,7 +2483,7 @@ class EntryView {
                     ForEach(this.histogramBins, itemGenerator: { bin: UInt32, idx: Int64 =>
                         if (idx % 2 == 0) {
                             Column {}
-                                .width(3)
+                                .width(2)
                                 .height(Int64(bin * 32 / 1000 + 2))
                                 .backgroundColor(Color(0xD8E59A3C))
                                 .margin(right: 1)
@@ -1561,7 +2509,7 @@ class EntryView {
                         ForEach(this.histRBins, itemGenerator: { bin: UInt32, idx: Int64 =>
                             if (idx % 2 == 0) {
                                 Column {}
-                                    .width(3)
+                                    .width(2)
                                     .height(Int64(bin * 32 / 1000 + 1))
                                     .backgroundColor(Color(DarkroomTheme.HIST_R))
                                     .margin(right: 1)
@@ -1575,7 +2523,7 @@ class EntryView {
                         ForEach(this.histGBins, itemGenerator: { bin: UInt32, idx: Int64 =>
                             if (idx % 2 == 0) {
                                 Column {}
-                                    .width(3)
+                                    .width(2)
                                     .height(Int64(bin * 32 / 1000 + 1))
                                     .backgroundColor(Color(DarkroomTheme.HIST_G))
                                     .margin(right: 1)
@@ -1589,7 +2537,7 @@ class EntryView {
                         ForEach(this.histBBins, itemGenerator: { bin: UInt32, idx: Int64 =>
                             if (idx % 2 == 0) {
                                 Column {}
-                                    .width(3)
+                                    .width(2)
                                     .height(Int64(bin * 32 / 1000 + 1))
                                     .backgroundColor(Color(DarkroomTheme.HIST_B))
                                     .margin(right: 1)
@@ -1813,11 +2761,72 @@ class EntryView {
                     .justifyContent(FlexAlign.Center)
                 }
 
-                // Unobstructed center gesture surface
-                Column {}
-                    .width(100.percent)
-                    .layoutWeight(1)
-                    .onTouch({ evt: TouchEvent => this.handleCanvasTouch(evt) })
+                // Unobstructed center gesture surface (with live glowing brush ring when painting)
+                Stack(alignContent: Alignment.TopStart) {
+                    if (this.brushModeActive) {
+                        Row {
+                            Text(if (this.brushToolIsBurn) { "暗房减光笔 -${formatFixed2(this.brushStrengthEv)}EV" } else { "暗房加光笔 +${formatFixed2(this.brushStrengthEv)}EV" })
+                                .fontSize(10)
+                                .fontWeight(FontWeight.Bold)
+                                .fontColor(Color(if (this.brushToolIsBurn) { 0xFF38BDF8 } else { DarkroomTheme.ACCENT }))
+                            Text(" · ${this.brushStampCount} 笔")
+                                .fontSize(10)
+                                .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                            Button("退出画笔")
+                                .fontSize(9)
+                                .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                .backgroundColor(Color(DarkroomTheme.ACCENT))
+                                .borderRadius(10)
+                                .height(20)
+                                .padding(left: 7, right: 7)
+                                .margin(left: 8)
+                                .onClick({ _ => this.applyLocalExpPreset("brush") })
+                        }
+                        .padding(left: 10, right: 8, top: 4, bottom: 4)
+                        .backgroundColor(Color(0xDD11141A))
+                        .borderRadius(14)
+                        .borderWidth(1)
+                        .borderColor(Color(if (this.brushToolIsBurn) { 0x8838BDF8 } else { 0x88E59A3C }))
+                        .margin(top: 6, left: 6)
+                    }
+
+                    if (this.brushModeActive && this.brushCursorVisible) {
+                        Column {}
+                            .width(Float64(this.brushRadiusNorm * this.canvasWidthVp * 1.4).vp)
+                            .height(Float64(this.brushRadiusNorm * this.canvasWidthVp * 1.4).vp)
+                            .borderRadius(Float64(this.brushRadiusNorm * this.canvasWidthVp * 0.7).vp)
+                            .borderWidth(2)
+                            .borderColor(Color(if (this.brushToolIsBurn) { 0xCC38BDF8 } else { 0xCCE59A3C }))
+                            .backgroundColor(Color(if (this.brushToolIsBurn) { 0x2638BDF8 } else { 0x26E59A3C }))
+                            .translate(
+                                x: (this.brushCursorX - this.brushRadiusNorm * this.canvasWidthVp * 0.7).vp,
+                                y: (this.brushCursorY - this.brushRadiusNorm * this.canvasWidthVp * 0.7).vp
+                            )
+                    }
+                }
+                .width(100.percent)
+                .layoutWeight(1)
+                .onAreaChange({ _: Area, newArea: Area =>
+                    let px: Float64 = match (newArea.position.x) {
+                        case Some(v) =>
+                            match (v) {
+                                case f: Float64 => f
+                                case _ => 10.0
+                            }
+                        case None => 10.0
+                    }
+                    let py: Float64 = match (newArea.position.y) {
+                        case Some(v) =>
+                            match (v) {
+                                case f: Float64 => f
+                                case _ => 68.0
+                            }
+                        case None => 68.0
+                    }
+                    this.touchSurfOffsetX = px
+                    this.touchSurfOffsetY = py
+                })
+                .onTouch({ evt: TouchEvent => this.handleCanvasTouch(evt) })
 
                 if (!this.immersiveMode) {
                     Row {
@@ -1828,54 +2837,91 @@ class EntryView {
                         }
 
                         Row {
-                            Button("拍摄")
-                                .fontSize(11)
-                                .fontWeight(FontWeight.Medium)
-                                .fontColor(Color(DarkroomTheme.BG_ROOT))
-                                .backgroundColor(Color(DarkroomTheme.SUCCESS))
-                                .borderRadius(14)
-                                .height(28)
-                                .padding(left: 10, right: 10)
-                                .onClick({ _ => this.openRangefinderCamera(front: false) })
+                            Row {
+                                if (this.iconUris.size > 4 && !this.iconUris[4].isEmpty()) {
+                                    Image(this.iconUris[4])
+                                        .width(12)
+                                        .height(12)
+                                        .margin(right: 3)
+                                }
+                                Text("拍摄")
+                                    .fontSize(10)
+                                    .fontWeight(FontWeight.Bold)
+                                    .fontColor(Color(DarkroomTheme.BG_ROOT))
+                            }
+                            .height(28)
+                            .padding(left: 7, right: 8)
+                            .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                            .borderRadius(14)
+                            .alignItems(VerticalAlign.Center)
+                            .onClick({ _ => this.openRangefinderCamera(front: false) })
 
-                            Button(if (this.splitWipeMode) { "退出分屏" } else { "分屏" })
-                                .fontSize(11)
-                                .fontColor(Color(if (this.splitWipeMode) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
-                                .backgroundColor(Color(if (this.splitWipeMode) { DarkroomTheme.ACCENT } else { 0xD81B2029 }))
-                                .borderRadius(14)
-                                .height(28)
-                                .padding(left: 10, right: 10)
-                                .margin(left: 5)
-                                .onClick({ _ => this.toggleSplitWipe() })
+                            Row {
+                                if (!this.splitWipeMode && this.iconUris.size > 5 && !this.iconUris[5].isEmpty()) {
+                                    Image(this.iconUris[5])
+                                        .width(12)
+                                        .height(12)
+                                        .margin(right: 3)
+                                }
+                                Text(if (this.splitWipeMode) { "退出" } else { "分屏" })
+                                    .fontSize(10)
+                                    .fontColor(Color(if (this.splitWipeMode) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                            }
+                            .height(28)
+                            .padding(left: 7, right: 8)
+                            .backgroundColor(Color(if (this.splitWipeMode) { DarkroomTheme.ACCENT } else { 0xD8151820 }))
+                            .borderRadius(14)
+                            .borderWidth(1)
+                            .borderColor(Color(if (this.splitWipeMode) { DarkroomTheme.ACCENT } else { 0x2EFFFFFF }))
+                            .alignItems(VerticalAlign.Center)
+                            .margin(left: 4)
+                            .onClick({ _ => this.toggleSplitWipe() })
 
-                            Button(if (this.showBefore) { "原图" } else { "对比" })
-                                .fontSize(11)
-                                .fontColor(Color(if (this.showBefore) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
-                                .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.ACCENT } else { 0xD81B2029 }))
-                                .borderRadius(14)
-                                .height(28)
-                                .padding(left: 10, right: 10)
-                                .margin(left: 6)
-                                .onTouch({ evt: TouchEvent =>
-                                    match (evt.eventType) {
-                                        case TouchType.Down =>
-                                            this.splitWipeMode = false
-                                            this.setBeforeOverlay(true)
-                                        case TouchType.Up => this.setBeforeOverlay(false)
-                                        case TouchType.Cancel => this.setBeforeOverlay(false)
-                                        case _ => ()
-                                    }
-                                })
+                            Row {
+                                if (!this.showBefore && this.iconUris.size > 6 && !this.iconUris[6].isEmpty()) {
+                                    Image(this.iconUris[6])
+                                        .width(12)
+                                        .height(12)
+                                        .margin(right: 3)
+                                }
+                                Text(if (this.showBefore) { "原图" } else { "对比" })
+                                    .fontSize(10)
+                                    .fontColor(Color(if (this.showBefore) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                            }
+                            .height(28)
+                            .padding(left: 7, right: 8)
+                            .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.ACCENT } else { 0xD8151820 }))
+                            .borderRadius(14)
+                            .borderWidth(1)
+                            .borderColor(Color(if (this.showBefore) { DarkroomTheme.ACCENT } else { 0x2EFFFFFF }))
+                            .alignItems(VerticalAlign.Center)
+                            .margin(left: 4)
+                            .onTouch({ evt: TouchEvent =>
+                                match (evt.eventType) {
+                                    case TouchType.Down =>
+                                        this.splitWipeMode = false
+                                        this.setBeforeOverlay(true)
+                                    case TouchType.Up => this.setBeforeOverlay(false)
+                                    case TouchType.Cancel => this.setBeforeOverlay(false)
+                                    case _ => ()
+                                }
+                            })
 
-                            Button("${formatFixed1(Float64(this.zoomScale))}×")
-                                .fontSize(11)
-                                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                                .backgroundColor(Color(0xD81B2029))
-                                .borderRadius(14)
-                                .height(28)
-                                .padding(left: 10, right: 10)
-                                .margin(left: 6)
-                                .onClick({ _ => this.cycleZoom() })
+                            Row {
+                                Text("${formatFixed1(Float64(this.zoomScale))}×")
+                                    .fontSize(10)
+                                    .fontWeight(FontWeight.Medium)
+                                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            }
+                            .height(28)
+                            .padding(left: 8, right: 8)
+                            .backgroundColor(Color(0xD8151820))
+                            .borderRadius(14)
+                            .borderWidth(1)
+                            .borderColor(Color(0x2EFFFFFF))
+                            .alignItems(VerticalAlign.Center)
+                            .margin(left: 4)
+                            .onClick({ _ => this.cycleZoom() })
                         }
                     }
                     .width(100.percent)
@@ -1999,6 +3045,42 @@ class EntryView {
     @Builder
     func buildFilmTab() {
         Column {
+            // Search all 121 measured film stocks + live match counter
+            Row {
+                TextInput(placeholder: "搜索 ${this.totalFilmStockCount} 款实测胶片 (Portra / Velvia / Agfa / Ilford)...", text: this.filmSearchQuery)
+                    .layoutWeight(1)
+                    .height(32)
+                    .fontSize(11)
+                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .placeholderColor(Color(DarkroomTheme.TEXT_MUTED))
+                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                    .borderRadius(10)
+                    .padding(left: 10, right: 8)
+                    .onChange({ val: String =>
+                        this.filmSearchQuery = val
+                    })
+
+                if (!this.filmSearchQuery.isEmpty()) {
+                    Button("清除")
+                        .fontSize(10)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                        .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                        .borderRadius(10)
+                        .height(30)
+                        .padding(left: 8, right: 8)
+                        .margin(left: 6)
+                        .onClick({ _ => this.filmSearchQuery = "" })
+                } else {
+                    Text("${this.filteredFilms().size}/${this.totalFilmStockCount}")
+                        .fontSize(10)
+                        .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                        .margin(left: 8)
+                }
+            }
+            .width(100.percent)
+            .alignItems(VerticalAlign.Center)
+            .margin(bottom: 8)
+
             // Category pills + quick Reset
             Row {
                 Scroll {
@@ -2036,50 +3118,110 @@ class EntryView {
             .width(100.percent)
             .margin(bottom: 10)
 
-            // Emulsion-striped analog film canister cards
+            // Skeuomorphic 35mm Metal Film Canister Cards with sprocket perforations & live emulsion thumbnails
             Scroll {
                 Row {
                     ForEach(this.filteredFilms(), itemGenerator: { stock: StockOption, _: Int64 =>
-                        Row {
-                            Column {}
-                                .width(4)
-                                .height(100.percent)
-                                .backgroundColor(Color(stock.accentColor))
-                                .borderRadius(2)
+                        Column {
+                            // Top 35mm Darkroom Sprocket Perforation Rebate Strip
+                            Row {
+                                ForEach([0, 1, 2, 3, 4, 5], itemGenerator: { sp: Int64, _: Int64 =>
+                                    Column {}
+                                        .width(9)
+                                        .height(4)
+                                        .borderRadius(1)
+                                        .backgroundColor(Color(if (this.filmStockId == stock.id) { 0xFF2D2418 } else { 0xFF1D212B }))
+                                }, keyGenerator: { sp: Int64, _: Int64 => "${stock.id}_sp_${sp}" })
+                            }
+                            .width(100.percent)
+                            .height(9)
+                            .padding(left: 7, right: 7)
+                            .backgroundColor(Color(0xFF07080B))
+                            .justifyContent(FlexAlign.SpaceBetween)
+                            .alignItems(VerticalAlign.Center)
 
+                            // Live Photo Filmstrip Preview Window
+                            Stack(alignContent: Alignment.TopEnd) {
+                                if (let Some(thumbPm) <- this.getFilmThumbForStock(stock)) {
+                                    Image(thumbPm)
+                                        .width(100.percent)
+                                        .height(62)
+                                        .objectFit(ImageFit.Cover)
+                                } else {
+                                    Column {}
+                                        .width(100.percent)
+                                        .height(62)
+                                        .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                                }
+
+                                // Left emulsion brand color stripe + Top-right star favorite button
+                                Row {
+                                    Column {}
+                                        .width(4)
+                                        .height(62)
+                                        .backgroundColor(Color(stock.accentColor))
+                                    Blank()
+                                    Text(if (this.isFavoriteFilm(stock.id)) { "★" } else { "☆" })
+                                        .fontSize(12)
+                                        .fontColor(Color(if (this.isFavoriteFilm(stock.id)) { DarkroomTheme.ACCENT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                        .padding(left: 6, right: 6, top: 2, bottom: 2)
+                                        .backgroundColor(Color(0x9907080A))
+                                        .borderRadius(8)
+                                        .margin(top: 4, right: 4)
+                                        .onClick({ _ => this.toggleFavoriteFilm(stock.id) })
+                                }
+                                .width(100.percent)
+                                .height(62)
+                                .alignItems(VerticalAlign.Top)
+                            }
+                            .width(100.percent)
+                            .height(62)
+
+                            // Bottom Brushed Metallic Canister Plate with DX-Code Dots
                             Column {
-                                Text(stock.displayName)
-                                    .fontSize(12)
-                                    .fontWeight(FontWeight.Medium)
-                                    .fontColor(Color(if (this.filmStockId == stock.id) { DarkroomTheme.ACCENT } else { DarkroomTheme.TEXT_PRIMARY }))
-                                    .maxLines(2)
+                                Row {
+                                    Text(stock.displayName)
+                                        .fontSize(11)
+                                        .fontWeight(FontWeight.Bold)
+                                        .fontColor(Color(if (this.filmStockId == stock.id) { DarkroomTheme.ACCENT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                        .maxLines(1)
+                                        .layoutWeight(1)
+                                }
+                                .width(100.percent)
                                 Row {
                                     Text(stock.isoLabel)
-                                        .fontSize(9)
+                                        .fontSize(8)
                                         .fontWeight(FontWeight.Bold)
-                                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                                        .fontColor(Color(if (this.filmStockId == stock.id) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
                                         .padding(left: 4, right: 4, top: 1, bottom: 1)
-                                        .backgroundColor(Color(0x40000000))
+                                        .backgroundColor(Color(if (this.filmStockId == stock.id) { DarkroomTheme.ACCENT } else { 0xFF232732 }))
                                         .borderRadius(3)
                                     Text(stock.category)
-                                        .fontSize(9)
+                                        .fontSize(8)
                                         .fontColor(Color(DarkroomTheme.TEXT_MUTED))
-                                        .margin(left: 4)
+                                        .margin(left: 5)
                                         .maxLines(1)
+                                        .layoutWeight(1)
+                                    // Metallic DX canister contact dots
+                                    Row {
+                                        Column {}.width(3).height(3).borderRadius(2).backgroundColor(Color(stock.accentColor))
+                                        Column {}.width(3).height(3).borderRadius(2).backgroundColor(Color(0xFF4B5563)).margin(left: 2)
+                                    }
                                 }
+                                .width(100.percent)
                                 .margin(top: 4)
                                 .alignItems(VerticalAlign.Center)
                             }
-                            .layoutWeight(1)
-                            .height(100.percent)
-                            .padding(left: 7, right: 6, top: 6, bottom: 6)
+                            .width(100.percent)
+                            .padding(left: 8, right: 7, top: 6, bottom: 6)
                             .alignItems(HorizontalAlign.Start)
-                            .justifyContent(FlexAlign.SpaceBetween)
                         }
-                        .width(136)
-                        .height(66)
-                        .margin(right: 8)
-                        .backgroundColor(Color(if (this.filmStockId == stock.id) { DarkroomTheme.BG_CARD_ACTIVE } else { DarkroomTheme.BG_CARD }))
+                        .width(146)
+                        .height(118)
+                        .margin(right: 9)
+                        .backgroundColor(Color(if (this.filmStockId == stock.id) { 0xFF211B13 } else { 0xFF151821 }))
+                        .borderWidth(if (this.filmStockId == stock.id) { 1.5 } else { 1 })
+                        .borderColor(Color(if (this.filmStockId == stock.id) { DarkroomTheme.ACCENT } else { 0xFF262A35 }))
                         .borderRadius(10)
                         .clip(true)
                         .onClick({ _ => this.selectFilmStock(stock) })
@@ -2140,47 +3282,30 @@ class EntryView {
             .alignItems(VerticalAlign.Center)
             .margin(bottom: 10)
 
-            Row {
-                Text("曝光补偿 (EV)")
-                    .fontSize(12)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                Text("${formatSigned2(this.exposureEv)} EV")
-                    .fontSize(12)
-                    .fontColor(Color(DarkroomTheme.ACCENT))
-            }
-            .width(100.percent)
-            .justifyContent(FlexAlign.SpaceBetween)
-            Slider(value: this.exposureEv, min: -4.0, max: 4.0, step: 0.05)
-                .trackColor(Color(DarkroomTheme.BG_CARD))
-                .selectedColor(Color(DarkroomTheme.ACCENT))
-                .blockColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                .onChange({ v: Float64, mode: SliderChangeMode =>
-                    this.exposureEv = v
-                    this.params.exposureCompensationEv = v
-                    this.onSliderModeChange(mode)
-                })
-                .margin(bottom: 10)
+            // Tactile Mechanical Ruler Dials for Exposure EV & Density Gamma (click value badge to snap to default)
+            buildRulerDial(
+                "ev",
+                "曝光补偿 (EV · 点数值归零)",
+                "${formatSigned2(this.exposureEv)} EV",
+                this.exposureEv,
+                -4.0,
+                4.0,
+                0.05,
+                0.0,
+                DarkroomTheme.ACCENT
+            )
 
-            Row {
-                Text("显影反差 (Gamma)")
-                    .fontSize(12)
-                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                Text(formatFixed2(this.densityGamma))
-                    .fontSize(12)
-                    .fontColor(Color(DarkroomTheme.ACCENT))
-            }
-            .width(100.percent)
-            .justifyContent(FlexAlign.SpaceBetween)
-            Slider(value: this.densityGamma, min: 0.5, max: 2.0, step: 0.05)
-                .trackColor(Color(DarkroomTheme.BG_CARD))
-                .selectedColor(Color(DarkroomTheme.ACCENT))
-                .blockColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                .onChange({ v: Float64, mode: SliderChangeMode =>
-                    this.densityGamma = v
-                    this.params.densityCurveGamma = v
-                    this.onSliderModeChange(mode)
-                })
-                .margin(bottom: 12)
+            buildRulerDial(
+                "gamma",
+                "显影反差 (Gamma)",
+                formatFixed2(this.densityGamma),
+                this.densityGamma,
+                0.5,
+                2.0,
+                0.05,
+                1.0,
+                DarkroomTheme.ACCENT
+            )
 
             // RFC-023 Scene Latitude dynamic range protection
             Row {
@@ -2282,6 +3407,218 @@ class EntryView {
     @Builder
     func buildDevelopTab() {
         Column {
+            // Phase 2.1-B: Clean-Room Linear Pre-Emulsion Physical Dodge & Burn Card
+            Column {
+                Row {
+                    Column {
+                        Row {
+                            Text("物理局部加减光 (Dodge & Burn)")
+                                .fontSize(12)
+                                .fontWeight(FontWeight.Bold)
+                                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            if (this.localExpActive) {
+                                Text("已生效")
+                                    .fontSize(9)
+                                    .fontWeight(FontWeight.Bold)
+                                    .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                    .backgroundColor(Color(DarkroomTheme.ACCENT))
+                                    .borderRadius(4)
+                                    .padding(left: 5, right: 5, top: 1, bottom: 1)
+                                    .margin(left: 6)
+                            }
+                        }
+                        .alignItems(VerticalAlign.Center)
+                        Text("线性光乳剂前曝光调节 · 真实参与 81-nm H&D 曲线与光晕")
+                            .fontSize(9)
+                            .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                            .margin(top: 2)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+
+                    if (this.localExpActive) {
+                        Button("重置")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                            .borderRadius(10)
+                            .height(24)
+                            .padding(left: 8, right: 8)
+                            .onClick({ _ => this.applyLocalExpPreset("off") })
+                    }
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .alignItems(VerticalAlign.Center)
+                .margin(bottom: 8)
+
+                // Quick darkroom Dodge & Burn preset pills
+                Scroll {
+                    Row {
+                        Button("天空压暗 -1.2EV")
+                            .fontSize(10)
+                            .fontColor(Color(if (this.localSkyEv < -0.1) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                            .backgroundColor(Color(if (this.localSkyEv < -0.1) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                            .borderRadius(12)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .margin(right: 6)
+                            .onClick({ _ => this.applyLocalExpPreset("sky_gnd") })
+
+                        Button("主体聚光 +0.7EV")
+                            .fontSize(10)
+                            .fontColor(Color(if (this.localSubjectEv > 0.1) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                            .backgroundColor(Color(if (this.localSubjectEv > 0.1) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                            .borderRadius(12)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .margin(right: 6)
+                            .onClick({ _ => this.applyLocalExpPreset("subject_pop") })
+
+                        Button(if (this.brushModeActive) { "退出遮光笔 (${this.brushStampCount})" } else { "暗房遮光笔" })
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(if (this.brushModeActive) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.SUCCESS }))
+                            .backgroundColor(Color(if (this.brushModeActive) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_PANEL }))
+                            .borderRadius(12)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .onClick({ _ => this.applyLocalExpPreset("brush") })
+                    }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .width(100.percent)
+                .margin(bottom: 8)
+
+                // Sky GND Slider
+                Row {
+                    Text("天空渐变减光 (Sky GND)")
+                        .fontSize(11)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                    Text("${formatSigned2(this.localSkyEv)} EV")
+                        .fontSize(11)
+                        .fontColor(Color(DarkroomTheme.ACCENT))
+                }.width(100.percent).justifyContent(FlexAlign.SpaceBetween)
+                Slider(value: this.localSkyEv, min: -2.5, max: 1.5, step: 0.1)
+                    .trackColor(Color(DarkroomTheme.BG_PANEL))
+                    .selectedColor(Color(DarkroomTheme.ACCENT))
+                    .onChange({ v: Float64, mode: SliderChangeMode =>
+                        this.localSkyEv = v
+                        match (mode) {
+                            case SliderChangeMode.End =>
+                                triggerHapticTick(6)
+                                this.triggerLocalExposureRender()
+                            case _ => ()
+                        }
+                    })
+
+                if (this.localSkyEv < -0.05 || this.localSkyEv > 0.05) {
+                    Row {
+                        Text("地平线过渡位置")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                        Text("${Int64(this.localSkyHorizon * 100.0)}%")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.ACCENT))
+                    }.width(100.percent).justifyContent(FlexAlign.SpaceBetween)
+                    Slider(value: this.localSkyHorizon, min: 0.2, max: 0.78, step: 0.02)
+                        .trackColor(Color(DarkroomTheme.BG_PANEL))
+                        .selectedColor(Color(DarkroomTheme.ACCENT))
+                        .onChange({ v: Float64, mode: SliderChangeMode =>
+                            this.localSkyHorizon = v
+                            match (mode) {
+                                case SliderChangeMode.End => this.triggerLocalExposureRender()
+                                case _ => ()
+                            }
+                        })
+                }
+
+                // Subject Radial Dodge/Burn Slider
+                Row {
+                    Text("中心主体聚光 (Subject Light)")
+                        .fontSize(11)
+                        .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                    Text("${formatSigned2(this.localSubjectEv)} EV")
+                        .fontSize(11)
+                        .fontColor(Color(DarkroomTheme.ACCENT))
+                }.width(100.percent).justifyContent(FlexAlign.SpaceBetween)
+                Slider(value: this.localSubjectEv, min: -2.0, max: 2.0, step: 0.1)
+                    .trackColor(Color(DarkroomTheme.BG_PANEL))
+                    .selectedColor(Color(DarkroomTheme.ACCENT))
+                    .onChange({ v: Float64, mode: SliderChangeMode =>
+                        this.localSubjectEv = v
+                        match (mode) {
+                            case SliderChangeMode.End =>
+                                triggerHapticTick(6)
+                                this.triggerLocalExposureRender()
+                            case _ => ()
+                        }
+                    })
+
+                // Darkroom Brush Tool Controls (visible when brush mode active or strokes exist)
+                if (this.brushModeActive || this.brushStampCount > 0) {
+                    Row {
+                        Button("加光笔 Dodge (+)")
+                            .fontSize(10)
+                            .fontColor(Color(if (!this.brushToolIsBurn) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                            .backgroundColor(Color(if (!this.brushToolIsBurn) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                            .borderRadius(10)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .onClick({ _ =>
+                                triggerHapticTick(6)
+                                this.brushToolIsBurn = false
+                            })
+
+                        Button("减光笔 Burn (-)")
+                            .fontSize(10)
+                            .fontColor(Color(if (this.brushToolIsBurn) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                            .backgroundColor(Color(if (this.brushToolIsBurn) { 0xFF38BDF8 } else { DarkroomTheme.BG_PANEL }))
+                            .borderRadius(10)
+                            .height(26)
+                            .padding(left: 9, right: 9)
+                            .margin(left: 6)
+                            .onClick({ _ =>
+                                triggerHapticTick(6)
+                                this.brushToolIsBurn = true
+                            })
+
+                        if (this.brushStampCount > 0) {
+                            Button("清除笔触 (${this.brushStampCount})")
+                                .fontSize(10)
+                                .fontColor(Color(DarkroomTheme.ERROR))
+                                .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                                .borderRadius(10)
+                                .height(26)
+                                .padding(left: 8, right: 8)
+                                .margin(left: 6)
+                                .onClick({ _ => this.clearBrushStrokes() })
+                        }
+                    }
+                    .width(100.percent)
+                    .margin(top: 6, bottom: 6)
+
+                    Row {
+                        Text("笔刷光晕半径 ${Int64(this.brushRadiusNorm * 100.0)}% · 强度 ${formatFixed2(this.brushStrengthEv)} EV")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                    }.width(100.percent)
+
+                    Slider(value: this.brushStrengthEv, min: 0.2, max: 1.5, step: 0.05)
+                        .trackColor(Color(DarkroomTheme.BG_PANEL))
+                        .selectedColor(Color(if (this.brushToolIsBurn) { 0xFF38BDF8 } else { DarkroomTheme.ACCENT }))
+                        .onChange({ v: Float64, _: SliderChangeMode => this.brushStrengthEv = v })
+                }
+            }
+            .width(100.percent)
+            .padding(10)
+            .backgroundColor(Color(DarkroomTheme.BG_CARD))
+            .borderRadius(12)
+            .borderWidth(1)
+            .borderColor(Color(if (this.localExpActive || this.brushModeActive) { DarkroomTheme.ACCENT } else { DarkroomTheme.BORDER }))
+            .margin(bottom: 12)
+
             // Optical Diffusion Filter (Black Pro-Mist / Pro-Mist / Glimmerglass / CineBloom)
             Row {
                 Text("光学柔光滤镜 (黑柔 / CineBloom)")
@@ -2603,56 +3940,42 @@ class EntryView {
                 .width(100.percent)
                 .margin(bottom: 12)
 
-                Row {
-                    Text("放大机曝光 (Print Exposure)")
-                        .fontSize(12)
-                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                    Text("${formatFixed2(this.printExposure)}×")
-                        .fontSize(12)
-                        .fontColor(Color(DarkroomTheme.ACCENT))
-                }.width(100.percent).justifyContent(FlexAlign.SpaceBetween)
-                Slider(value: this.printExposure, min: 0.2, max: 4.0, step: 0.05)
-                    .trackColor(Color(DarkroomTheme.BG_CARD))
-                    .selectedColor(Color(DarkroomTheme.ACCENT))
-                    .onChange({ v: Float64, mode: SliderChangeMode =>
-                        this.printExposure = v
-                        this.params.printExposure = v
-                        this.onSliderModeChange(mode)
-                    })
+                // Tactile Enlarger Mechanical Ruler Dials (Print Exposure + Y/M Dichroic Filter Head)
+                buildRulerDial(
+                    "print_exp",
+                    "放大机曝光 (Print Exposure)",
+                    "${formatFixed2(this.printExposure)}×",
+                    this.printExposure,
+                    0.2,
+                    4.0,
+                    0.05,
+                    1.0,
+                    DarkroomTheme.ACCENT
+                )
 
-                Row {
-                    Text("黄色滤色头 (Y · 冷暖)")
-                        .fontSize(12)
-                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                    Text(formatSigned2(this.yFilterShift))
-                        .fontSize(12)
-                        .fontColor(Color(DarkroomTheme.ACCENT))
-                }.width(100.percent).justifyContent(FlexAlign.SpaceBetween)
-                Slider(value: this.yFilterShift, min: -1.0, max: 1.0, step: 0.02)
-                    .trackColor(Color(DarkroomTheme.BG_CARD))
-                    .selectedColor(Color(DarkroomTheme.ACCENT))
-                    .onChange({ v: Float64, mode: SliderChangeMode =>
-                        this.yFilterShift = v
-                        this.params.yFilterShift = v
-                        this.onSliderModeChange(mode)
-                    })
+                buildRulerDial(
+                    "y_shift",
+                    "黄色滤色头 (Y · 冷暖)",
+                    formatSigned2(this.yFilterShift),
+                    this.yFilterShift,
+                    -1.0,
+                    1.0,
+                    0.02,
+                    0.0,
+                    0xFFEAB308
+                )
 
-                Row {
-                    Text("品红滤色头 (M · 绿品)")
-                        .fontSize(12)
-                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                    Text(formatSigned2(this.mFilterShift))
-                        .fontSize(12)
-                        .fontColor(Color(DarkroomTheme.ACCENT))
-                }.width(100.percent).justifyContent(FlexAlign.SpaceBetween)
-                Slider(value: this.mFilterShift, min: -1.0, max: 1.0, step: 0.02)
-                    .trackColor(Color(DarkroomTheme.BG_CARD))
-                    .selectedColor(Color(DarkroomTheme.ACCENT))
-                    .onChange({ v: Float64, mode: SliderChangeMode =>
-                        this.mFilterShift = v
-                        this.params.mFilterShift = v
-                        this.onSliderModeChange(mode)
-                    })
+                buildRulerDial(
+                    "m_shift",
+                    "品红滤色头 (M · 绿品)",
+                    formatSigned2(this.mFilterShift),
+                    this.mFilterShift,
+                    -1.0,
+                    1.0,
+                    0.02,
+                    0.0,
+                    0xFFEC4899
+                )
 
                 Row {
                     Text("相纸预闪 (Pre-Flash)")
@@ -3057,6 +4380,16 @@ class EntryView {
                         .fontSize(12)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    Text("支持多图入卷 · 同步配方 · 整卷导出")
+                        .fontSize(9)
+                        .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .alignItems(VerticalAlign.Center)
+                .margin(bottom: 7)
+
+                Scroll {
                     Row {
                         Button("导入 RAW")
                             .fontSize(10)
@@ -3064,32 +4397,52 @@ class EntryView {
                             .fontColor(Color(DarkroomTheme.BG_ROOT))
                             .backgroundColor(Color(DarkroomTheme.SUCCESS))
                             .borderRadius(10)
-                            .height(24)
-                            .padding(left: 8, right: 8)
+                            .height(25)
+                            .padding(left: 9, right: 9)
                             .onClick({ _ => this.pickRawPhoto() })
                         Button("批量入卷")
                             .fontSize(10)
                             .fontColor(Color(DarkroomTheme.BG_ROOT))
                             .backgroundColor(Color(DarkroomTheme.ACCENT))
                             .borderRadius(10)
-                            .height(24)
-                            .padding(left: 8, right: 8)
-                            .margin(left: 5)
+                            .height(25)
+                            .padding(left: 9, right: 9)
+                            .margin(left: 6)
                             .onClick({ _ => this.importBatchRoll() })
                         Button("同步整卷")
                             .fontSize(10)
                             .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
                             .backgroundColor(Color(DarkroomTheme.BG_PANEL))
                             .borderRadius(10)
-                            .height(24)
-                            .padding(left: 8, right: 8)
-                            .margin(left: 5)
+                            .height(25)
+                            .padding(left: 9, right: 9)
+                            .margin(left: 6)
                             .onClick({ _ => this.syncRecipeToEntireRoll() })
+                        Button("整卷导出")
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(DarkroomTheme.ACCENT))
+                            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                            .borderRadius(10)
+                            .height(25)
+                            .padding(left: 9, right: 9)
+                            .margin(left: 6)
+                            .onClick({ _ => this.exportEntireRollToGallery() })
+                        Button("35mm 联系表")
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                            .borderRadius(10)
+                            .height(25)
+                            .padding(left: 9, right: 9)
+                            .margin(left: 6)
+                            .onClick({ _ => this.exportContactSheetToGallery() })
                     }
                 }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
                 .width(100.percent)
-                .justifyContent(FlexAlign.SpaceBetween)
-                .alignItems(VerticalAlign.Center)
                 .margin(bottom: 8)
 
                 Scroll {
@@ -3245,28 +4598,83 @@ class EntryView {
                 .margin(bottom: 8)
 
                 Row {
-                    Button("JPEG (体积小)")
+                    Button("JPEG")
                         .fontSize(11)
-                        .fontColor(Color(if (!this.exportIsPng) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
-                        .backgroundColor(Color(if (!this.exportIsPng) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                        .fontColor(Color(if (this.exportFormatMode == 0) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                        .backgroundColor(Color(if (this.exportFormatMode == 0) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
                         .borderRadius(12)
                         .height(28)
-                        .padding(left: 12, right: 12)
-                        .onClick({ _ => this.exportIsPng = false })
+                        .padding(left: 11, right: 11)
+                        .onClick({ _ => this.exportFormatMode = 0 })
 
                     Button("PNG (无损)")
                         .fontSize(11)
-                        .fontColor(Color(if (this.exportIsPng) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
-                        .backgroundColor(Color(if (this.exportIsPng) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                        .fontColor(Color(if (this.exportFormatMode == 1) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                        .backgroundColor(Color(if (this.exportFormatMode == 1) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
                         .borderRadius(12)
                         .height(28)
-                        .padding(left: 12, right: 12)
-                        .margin(left: 8)
-                        .onClick({ _ => this.exportIsPng = true })
+                        .padding(left: 11, right: 11)
+                        .margin(left: 6)
+                        .onClick({ _ => this.exportFormatMode = 1 })
+
+                    Button("16-bit TIFF 归档")
+                        .fontSize(11)
+                        .fontColor(Color(if (this.exportFormatMode == 2) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                        .backgroundColor(Color(if (this.exportFormatMode == 2) { DarkroomTheme.SUCCESS } else { DarkroomTheme.BG_PANEL }))
+                        .borderRadius(12)
+                        .height(28)
+                        .padding(left: 11, right: 11)
+                        .margin(left: 6)
+                        .onClick({ _ => this.exportFormatMode = 2 })
                 }
                 .margin(bottom: 8)
 
-                if (!this.exportIsPng) {
+                if (this.exportFormatMode != 2) {
+                    Row {
+                        Text("画廊装裱相框")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                        Row {
+                            Button("无相框")
+                                .fontSize(10)
+                                .fontColor(Color(if (this.exportGalleryFrameMode == 0) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                .backgroundColor(Color(if (this.exportGalleryFrameMode == 0) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                                .borderRadius(10)
+                                .height(24)
+                                .padding(left: 8, right: 8)
+                                .onClick({ _ => this.exportGalleryFrameMode = 0 })
+                            Button("白边画廊")
+                                .fontSize(10)
+                                .fontColor(Color(if (this.exportGalleryFrameMode == 1) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                .backgroundColor(Color(if (this.exportGalleryFrameMode == 1) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                                .borderRadius(10)
+                                .height(24)
+                                .padding(left: 8, right: 8)
+                                .margin(left: 5)
+                                .onClick({ _ => this.exportGalleryFrameMode = 1 })
+                            Button("暗房黑框")
+                                .fontSize(10)
+                                .fontColor(Color(if (this.exportGalleryFrameMode == 2) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                .backgroundColor(Color(if (this.exportGalleryFrameMode == 2) { DarkroomTheme.ACCENT } else { DarkroomTheme.BG_PANEL }))
+                                .borderRadius(10)
+                                .height(24)
+                                .padding(left: 8, right: 8)
+                                .margin(left: 5)
+                                .onClick({ _ => this.exportGalleryFrameMode = 2 })
+                        }
+                    }
+                    .width(100.percent)
+                    .justifyContent(FlexAlign.SpaceBetween)
+                    .alignItems(VerticalAlign.Center)
+                    .margin(bottom: 8)
+                }
+
+                if (this.exportFormatMode == 2) {
+                    Text("真实 16-bit/通道未压缩 RGB TIFF · 完整保留 81 波长 Vulkan 65535 级物理色阶")
+                        .fontSize(10)
+                        .fontColor(Color(DarkroomTheme.SUCCESS))
+                        .margin(bottom: 8)
+                } else if (this.exportFormatMode == 0) {
                     Row {
                         Text("JPEG 质量")
                             .fontSize(11)
@@ -3298,13 +4706,19 @@ class EntryView {
                     .margin(bottom: 8)
                 }
 
-                Button(if (this.isExporting) { "正在全分辨率渲染并保存..." } else { "导出全分辨率成品至系统相册" })
+                Button(if (this.isExporting) {
+                    "正在全分辨率冲印 (${Int64(this.exportProgressPct)}%)..."
+                } else if (this.exportFormatMode == 2) {
+                    "导出 16-bit 无损 TIFF 归档至「文件管理」"
+                } else {
+                    "导出全分辨率成品至系统相册"
+                })
                     .width(100.percent)
                     .height(38)
                     .fontSize(12)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(Color(DarkroomTheme.BG_ROOT))
-                    .backgroundColor(Color(DarkroomTheme.ACCENT))
+                    .backgroundColor(Color(if (this.exportFormatMode == 2) { DarkroomTheme.SUCCESS } else { DarkroomTheme.ACCENT }))
                     .borderRadius(10)
                     .onClick({ _ => this.exportFullToGallery() })
             }
@@ -3382,6 +4796,54 @@ class EntryView {
                         .fontSize(10)
                         .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
                         .margin(top: 8)
+                }
+            }
+            .width(100.percent)
+            .padding(11)
+            .backgroundColor(Color(DarkroomTheme.BG_CARD))
+            .borderRadius(12)
+            .alignItems(HorizontalAlign.Start)
+            .margin(bottom: 10)
+
+            // 4.5. HarmonyOS All-Scenario Continuation, LiveViewKit Capsule & Home Shortcuts Card (Phase 2.1-C)
+            Column {
+                Text("鸿蒙全场景 · 跨端接续 / 实况窗 / 桌面快捷方式")
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .margin(bottom: 4)
+                Text("跨端接续: ${this.continuationStatus}")
+                    .fontSize(10)
+                    .fontColor(Color(DarkroomTheme.SUCCESS))
+                Text("显影实况窗: ${this.liveCapsuleStatus}")
+                    .fontSize(10)
+                    .fontColor(Color(DarkroomTheme.ACCENT))
+                    .margin(top: 2)
+                Text("长按图标快捷直达: 胶片旁轴快拍 · Portra 400 暗房 · 导入 16-bit RAW")
+                    .fontSize(9)
+                    .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                    .margin(top: 2, bottom: 8)
+
+                Row {
+                    Button("保存跨端接续快照")
+                        .fontSize(10)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Color(DarkroomTheme.BG_ROOT))
+                        .backgroundColor(Color(DarkroomTheme.ACCENT))
+                        .borderRadius(10)
+                        .height(26)
+                        .padding(left: 10, right: 10)
+                        .onClick({ _ => this.saveContinuationSnapshotManual() })
+
+                    Button("从分布式快照恢复")
+                        .fontSize(10)
+                        .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                        .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                        .borderRadius(10)
+                        .height(26)
+                        .padding(left: 10, right: 10)
+                        .margin(left: 8)
+                        .onClick({ _ => this.restoreFromDistributedContinuation() })
                 }
             }
             .width(100.percent)
@@ -3594,50 +5056,126 @@ class EntryView {
                     .alignItems(HorizontalAlign.Center)
                 }
 
-                // Subtle Rangefinder Center Focus Patch & Meter Readout
-                Column {
-                    Row {
-                        Text("35mm RANGEFINDER · LIVE FILM LUT")
-                            .fontSize(9)
-                            .fontWeight(FontWeight.Bold)
-                            .fontColor(Color(DarkroomTheme.ACCENT))
-                            .padding(left: 8, right: 8, top: 3, bottom: 3)
-                            .backgroundColor(Color(0x9907080A))
-                            .borderRadius(8)
+                // Optical Rangefinder Brightlines (35mm / 50mm / XPAN 65:24) + Coupled Focus Patch
+                Stack(alignContent: Alignment.Center) {
+                    // XPAN panoramic dark letterbox masks when frameline mode == 2
+                    if (this.cameraFramelineMode == 2) {
+                        Column {
+                            Column {}
+                                .width(100.percent)
+                                .height(29.percent)
+                                .backgroundColor(Color(0xB8040507))
+                            Blank()
+                            Column {}
+                                .width(100.percent)
+                                .height(29.percent)
+                                .backgroundColor(Color(0xB8040507))
+                        }
+                        .width(100.percent)
+                        .height(100.percent)
+                    }
+
+                    // Precision Engraved Leica-style Optical Brightline Frame
+                    Column {
+                        Row {
+                            Column {}
+                                .width(18).height(18)
+                                .borderWidth(EdgeWidths(top: 2.vp, left: 2.vp))
+                                .borderColor(Color(0xDDFFFBEB))
+                            Column {}
+                                .width(18).height(18)
+                                .borderWidth(EdgeWidths(top: 2.vp, right: 2.vp))
+                                .borderColor(Color(0xDDFFFBEB))
+                        }
+                        .width(100.percent)
+                        .justifyContent(FlexAlign.SpaceBetween)
+
+                        // Center Coupled Rangefinder Golden Split-Image Focus Patch
+                        Stack(alignContent: Alignment.Center) {
+                            Column {}
+                                .width(48)
+                                .height(32)
+                                .backgroundColor(Color(0x1FE59A3C))
+                                .borderWidth(1)
+                                .borderColor(Color(0xAAE59A3C))
+                                .borderRadius(2)
+                            Column {}.width(10).height(1).backgroundColor(Color(0xCCE59A3C))
+                            Column {}.width(1).height(10).backgroundColor(Color(0xCCE59A3C))
+                        }
+                        .width(48)
+                        .height(32)
+
+                        Row {
+                            Column {}
+                                .width(18).height(18)
+                                .borderWidth(EdgeWidths(bottom: 2.vp, left: 2.vp))
+                                .borderColor(Color(0xDDFFFBEB))
+                            Column {}
+                                .width(18).height(18)
+                                .borderWidth(EdgeWidths(bottom: 2.vp, right: 2.vp))
+                                .borderColor(Color(0xDDFFFBEB))
+                        }
+                        .width(100.percent)
+                        .justifyContent(FlexAlign.SpaceBetween)
+                    }
+                    .width(if (this.cameraFramelineMode == 0) { 86.percent } else if (this.cameraFramelineMode == 1) { 64.percent } else { 92.percent })
+                    .height(if (this.cameraFramelineMode == 0) { 78.percent } else if (this.cameraFramelineMode == 1) { 58.percent } else { 40.percent })
+                    .justifyContent(FlexAlign.SpaceBetween)
+                    .alignItems(HorizontalAlign.Center)
+                    .animationStart(AnimateParam(duration: 240, curve: Curve.FastOutSlowIn))
+                    .animationEnd()
+
+                    // Top & Bottom Viewfinder HUD Pills (Brightline Selector + Meter Readout)
+                    Column {
+                        Row {
+                            ForEach([0, 1, 2], itemGenerator: { fm: Int64, _: Int64 =>
+                                Text(if (fm == 0) { "35mm" } else if (fm == 1) { "50mm" } else { "XPAN" })
+                                    .fontSize(9)
+                                    .fontWeight(FontWeight.Bold)
+                                    .fontColor(Color(if (this.cameraFramelineMode == fm) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.ACCENT }))
+                                    .padding(left: 8, right: 8, top: 3, bottom: 3)
+                                    .backgroundColor(Color(if (this.cameraFramelineMode == fm) { DarkroomTheme.ACCENT } else { 0xAA07080A }))
+                                    .borderRadius(8)
+                                    .margin(left: 3, right: 3)
+                                    .onClick({ _ =>
+                                        triggerHapticTick(6)
+                                        this.cameraFramelineMode = fm
+                                    })
+                            }, keyGenerator: { fm: Int64, _: Int64 => "fm_${fm}" })
+                        }
+                        .width(100.percent)
+                        .justifyContent(FlexAlign.Center)
+                        .padding(top: 10)
+
+                        Row {
+                            Text(if (this.lightMeterActive) { this.meterShutterText } else { "测光就绪 · 实拍直出 81 波长物理暗房" })
+                                .fontSize(10)
+                                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                                .padding(left: 9, right: 9, top: 3, bottom: 3)
+                                .backgroundColor(Color(0xAA07080A))
+                                .borderRadius(8)
+                        }
+                        .width(100.percent)
+                        .justifyContent(FlexAlign.Center)
+                        .padding(bottom: 10)
                     }
                     .width(100.percent)
-                    .justifyContent(FlexAlign.Center)
-                    .padding(top: 10)
-
-                    Column {}
-                        .width(42)
-                        .height(28)
-                        .borderWidth(1)
-                        .borderColor(Color(0x88E59A3C))
-                        .borderRadius(2)
-
-                    Row {
-                        Text(if (this.lightMeterActive) { this.meterShutterText } else { "测光就绪 · 实拍直出 81 波长物理暗房" })
-                            .fontSize(10)
-                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
-                            .padding(left: 9, right: 9, top: 3, bottom: 3)
-                            .backgroundColor(Color(0x9907080A))
-                            .borderRadius(8)
-                    }
-                    .width(100.percent)
-                    .justifyContent(FlexAlign.Center)
-                    .padding(bottom: 10)
+                    .height(100.percent)
+                    .justifyContent(FlexAlign.SpaceBetween)
+                    .alignItems(HorizontalAlign.Center)
                 }
                 .width(100.percent)
                 .height(100.percent)
-                .justifyContent(FlexAlign.SpaceBetween)
-                .alignItems(HorizontalAlign.Center)
 
+                // Mechanical Twin Focal-Plane Shutter Curtain Flash
                 if (this.cameraShutterFlash) {
-                    Column {}
-                        .width(100.percent)
-                        .height(100.percent)
-                        .backgroundColor(Color(0xCCFFFFFF))
+                    Column {
+                        Column {}.width(100.percent).layoutWeight(1).backgroundColor(Color(0xEE040507))
+                        Column {}.width(100.percent).height(4).backgroundColor(Color(0xFFE59A3C))
+                        Column {}.width(100.percent).layoutWeight(1).backgroundColor(Color(0xEE040507))
+                    }
+                    .width(100.percent)
+                    .height(100.percent)
                 }
             }
             .width(100.percent)
@@ -3725,6 +5263,373 @@ class EntryView {
         .backgroundColor(Color(DarkroomTheme.BG_ROOT))
     }
 
+    @Builder
+    func buildExportProgressOverlay() {
+        Column {
+            Column {
+                Row {
+                    Row {
+                        LoadingProgress()
+                            .width(18)
+                            .height(18)
+                            .color(Color(DarkroomTheme.ACCENT))
+                        Text("81 波长物理暗房全分辨率冲印")
+                            .fontSize(13)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                            .margin(left: 8)
+                    }
+                    .alignItems(VerticalAlign.Center)
+
+                    Text("${Int64(this.exportProgressPct)}%")
+                        .fontSize(13)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.ACCENT))
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .alignItems(VerticalAlign.Center)
+
+                Text(this.exportStageText)
+                    .fontSize(11)
+                    .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                    .margin(top: 8, bottom: 10)
+                    .maxLines(2)
+
+                // Smooth amber progress track
+                Stack(alignContent: Alignment.Start) {
+                    Column {}
+                        .width(100.percent)
+                        .height(6)
+                        .backgroundColor(Color(DarkroomTheme.BG_ROOT))
+                        .borderRadius(3)
+                    Column {}
+                        .width(clampF64(this.exportProgressPct, 2.0, 100.0).percent)
+                        .height(6)
+                        .backgroundColor(Color(if (this.exportFormatMode == 2) { DarkroomTheme.SUCCESS } else { DarkroomTheme.ACCENT }))
+                        .borderRadius(3)
+                        .animationStart(AnimateParam(duration: 180, curve: Curve.EaseOut))
+                        .animationEnd()
+                }
+                .width(100.percent)
+                .height(6)
+                .margin(bottom: 14)
+
+                Button("取消冲印 (spk_cancel)")
+                    .width(100.percent)
+                    .height(34)
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                    .borderRadius(10)
+                    .onClick({ _ => this.cancelActiveExport() })
+            }
+            .width(86.percent)
+            .padding(16)
+            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+            .borderRadius(16)
+            .borderWidth(1)
+            .borderColor(Color(DarkroomTheme.BORDER))
+            .alignItems(HorizontalAlign.Start)
+        }
+        .width(100.percent)
+        .height(100.percent)
+        .backgroundColor(Color(0xB807080A))
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+    }
+
+    private func openAboutModal(): Unit {
+        triggerHapticTick(8)
+        this.aboutPageIndex = 0
+        this.mascotFloatUp = false
+        this.mascotBlink = false
+        this.mascotOrbitDeg = 0.0
+        this.aboutModalOpen = true
+        let myEpoch = this.aboutAnimEpoch.fetchAdd(1) + 1
+        // Gentle 60fps-interpolated HDC-style floating + blinking + orbital loop while modal is open
+        spawn {
+            var tick: Int64 = 0
+            while (this.aboutModalOpen && this.aboutAnimEpoch.load() == myEpoch) {
+                tick += 1
+                let floatPhase = (tick % 2 == 1)
+                let nextDeg = Float32((tick * 90) % 36000)
+                launch {
+                    if (this.aboutModalOpen) {
+                        this.mascotFloatUp = floatPhase
+                        this.mascotOrbitDeg = nextDeg
+                    }
+                }
+                if (tick % 3 == 0) {
+                    sleep(Duration.millisecond * 380)
+                    if (!this.aboutModalOpen || this.aboutAnimEpoch.load() != myEpoch) { break }
+                    launch { this.mascotBlink = true }
+                    sleep(Duration.millisecond * 140)
+                    if (!this.aboutModalOpen || this.aboutAnimEpoch.load() != myEpoch) { break }
+                    launch { this.mascotBlink = false }
+                    sleep(Duration.millisecond * 380)
+                } else {
+                    sleep(Duration.millisecond * 900)
+                }
+            }
+        }
+    }
+
+    private func closeAboutModal(): Unit {
+        triggerHapticTick(6)
+        this.aboutAnimEpoch.fetchAdd(1)
+        this.aboutModalOpen = false
+    }
+
+    @Builder
+    func buildCuteHdcMascotOrb(orbIndex: Int64, primaryHex: UInt32, glowHex: UInt32, badgeText: String) {
+        Stack(alignContent: Alignment.Center) {
+            // Studio-grade W3C SVG crystal aurora mascot orb (includes seamless radial aura)
+            if (orbIndex >= 0 && orbIndex < this.aboutOrbUris.size && !this.aboutOrbUris[orbIndex].isEmpty()) {
+                Image(this.aboutOrbUris[orbIndex])
+                    .width(138)
+                    .height(138)
+                    .objectFit(ImageFit.Contain)
+                    .translate(x: 0, y: if (this.mascotFloatUp) { -5 } else { 3 })
+                    .rotate(angle: if (this.mascotFloatUp) { 2.5 } else { -2.5 })
+                    .scale(x: if (this.mascotBlink) { 1.05 } else if (this.mascotFloatUp) { 1.03 } else { 0.98 }, y: if (this.mascotBlink) { 0.95 } else if (this.mascotFloatUp) { 1.03 } else { 0.98 })
+                    .animationStart(AnimateParam(duration: 900, curve: Curve.EaseInOut))
+                    .animationEnd()
+            } else {
+                Column {}
+                    .width(72)
+                    .height(72)
+                    .borderRadius(36)
+                    .backgroundColor(Color(primaryHex))
+            }
+
+            // Micro optical badge chip at top-right of stage
+            Text(badgeText)
+                .fontSize(8)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                .padding(left: 7, right: 7, top: 2, bottom: 2)
+                .backgroundColor(Color(0xBB0A0C10))
+                .borderRadius(8)
+                .borderWidth(1)
+                .borderColor(Color(0x44FFFFFF))
+                .translate(x: 58, y: -46)
+        }
+        .width(172)
+        .height(126)
+    }
+
+    @Builder
+    func buildAboutSlideCard(
+        orbIndex: Int64,
+        primaryHex: UInt32,
+        glowHex: UInt32,
+        badgeText: String,
+        title: String,
+        subtitle: String,
+        desc: String
+    ) {
+        Column {
+            buildCuteHdcMascotOrb(orbIndex, primaryHex, glowHex, badgeText)
+
+            Text(title)
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
+                .margin(top: 4)
+                .textAlign(TextAlign.Center)
+
+            Text(subtitle)
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Color(primaryHex))
+                .margin(top: 3)
+                .textAlign(TextAlign.Center)
+
+            Text(desc)
+                .fontSize(11)
+                .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                .margin(top: 7)
+                .textAlign(TextAlign.Center)
+                .maxLines(4)
+        }
+        .width(100.percent)
+        .padding(left: 12, right: 12, top: 6, bottom: 10)
+        .backgroundColor(Color(DarkroomTheme.BG_CARD))
+        .borderRadius(14)
+        .alignItems(HorizontalAlign.Center)
+    }
+
+    @Builder
+    func buildAboutModalOverlay() {
+        Column {
+            Column {
+                // Brand Header
+                Row {
+                    Column {
+                        Row {
+                            Text("SPEKTRALAB")
+                                .fontSize(18)
+                                .fontWeight(FontWeight.Bold)
+                                .fontColor(Color(DarkroomTheme.ACCENT))
+                            Text("v2.1 · 纯仓颉")
+                                .fontSize(9)
+                                .fontWeight(FontWeight.Bold)
+                                .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                .backgroundColor(Color(DarkroomTheme.SUCCESS))
+                                .borderRadius(4)
+                                .padding(left: 6, right: 6, top: 2, bottom: 2)
+                                .margin(left: 7)
+                        }
+                        .alignItems(VerticalAlign.Center)
+
+                        Text("鸿蒙原生 81 波长物理胶片暗房 · 左右滑动探索")
+                            .fontSize(10)
+                            .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                            .margin(top: 3)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+
+                    Column {
+                        Text("×")
+                            .fontSize(18)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Color(DarkroomTheme.TEXT_SECONDARY))
+                    }
+                    .width(30)
+                    .height(30)
+                    .borderRadius(15)
+                    .backgroundColor(Color(DarkroomTheme.BG_CARD))
+                    .justifyContent(FlexAlign.Center)
+                    .alignItems(HorizontalAlign.Center)
+                    .onClick({ _ => this.closeAboutModal() })
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.SpaceBetween)
+                .alignItems(VerticalAlign.Top)
+                .margin(bottom: 12)
+
+                // Horizontal 4-page Feature Carousel with Cute Animated HDC-Style Crystal SVG Orbs
+                Swiper(controller: this.aboutSwiperController) {
+                    buildAboutSlideCard(
+                        0,
+                        0xE59A3C,
+                        0x28E59A3C,
+                        "81-NM",
+                        "81 波长光谱物理暗房",
+                        "380–780 nm 实测乳剂与放大机光学",
+                        "内置 130 份实测胶片与相纸光谱曲线，真实模拟银盐颗粒、片基光晕、Wratten/黑柔光学滤镜、135/120 齿孔片边与 90 年代石英日期后背。"
+                    )
+                    buildAboutSlideCard(
+                        1,
+                        0x2FA36B,
+                        0x282FA36B,
+                        "P3 · 16-BIT",
+                        "16-bit RAW · Display P3 广色域",
+                        "LibRaw 0.22.2 线性解码与无损归档",
+                        "支持 DNG/ARW/NEF/CR3 16-bit 线性 ProPhoto 解码、端到端 Display P3 ICC 色彩管理、画廊装裱相框、35mm 联系表与真 16-bit 无损 RGB TIFF 归档。"
+                    )
+                    buildAboutSlideCard(
+                        2,
+                        0x38BDF8,
+                        0x2838BDF8,
+                        "HARMONY",
+                        "鸿蒙全场景独创交互体验",
+                        "碰一碰递胶卷 · 双轨旁轴胶片相机",
+                        "支持 ShareKit 手机轻碰互传 .spkfilm 胶卷配方、DistributedKV 跨端配方库同步、零拷贝双轨旁轴胶片相机（含 XMAGE 直拍）与硬件多光谱测光表。"
+                    )
+                    buildAboutSlideCard(
+                        3,
+                        0xC084FC,
+                        0x28C084FC,
+                        "CANGJIE",
+                        "100% 纯仓颉 + 零 NAPI 架构",
+                        "Pure Cangjie 1.2 · Vulkan Compute",
+                        "零 ArkTS UI 代码，仓颉并发暗房调度直连 OHOS NDK C++20/Vulkan 管线；下一代完全自研洁净室光学引擎 LumenOptics 持续演进中。"
+                    )
+                }
+                .index(UInt32(this.aboutPageIndex))
+                .indicator(false)
+                .loop(false)
+                .duration(280)
+                .curve(Curve.FastOutSlowIn)
+                .width(100.percent)
+                .height(242)
+                .onChange({ idx: Int32 =>
+                    triggerHapticTick(5)
+                    this.aboutPageIndex = Int64(idx)
+                })
+
+                // 4 Interactive Pagination Dots
+                Row {
+                    ForEach([0, 1, 2, 3], itemGenerator: { pIdx: Int64, _: Int64 =>
+                        Column {}
+                            .width(if (this.aboutPageIndex == pIdx) { 20 } else { 7 })
+                            .height(7)
+                            .borderRadius(4)
+                            .backgroundColor(Color(if (this.aboutPageIndex == pIdx) { DarkroomTheme.ACCENT } else { 0xFF3A3F4B }))
+                            .margin(left: 4, right: 4)
+                            .animationStart(AnimateParam(duration: 220, curve: Curve.FastOutSlowIn))
+                            .animationEnd()
+                            .onClick({ _ =>
+                                triggerHapticTick(5)
+                                this.aboutPageIndex = pIdx
+                            })
+                    }, keyGenerator: { pIdx: Int64, _: Int64 => "dot_${pIdx}" })
+                }
+                .width(100.percent)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .margin(top: 12, bottom: 12)
+
+                // Live Device & License Footer
+                Column {
+                    Text("设备引擎: ${this.gpuSummary}")
+                        .fontSize(9)
+                        .fontColor(Color(DarkroomTheme.SUCCESS))
+                        .maxLines(1)
+                    Text("开源合规: GPL-3.0-or-later · CC BY-SA 4.0 · LibRaw 0.22.2 (LGPL-2.1) · MIT")
+                        .fontSize(9)
+                        .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                        .margin(top: 2)
+                        .maxLines(1)
+                }
+                .width(100.percent)
+                .padding(left: 10, right: 10, top: 8, bottom: 8)
+                .backgroundColor(Color(DarkroomTheme.BG_ROOT))
+                .borderRadius(9)
+                .alignItems(HorizontalAlign.Start)
+                .margin(bottom: 12)
+
+                Button("返回物理暗房")
+                    .width(100.percent)
+                    .height(36)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Color(DarkroomTheme.BG_ROOT))
+                    .backgroundColor(Color(DarkroomTheme.ACCENT))
+                    .borderRadius(10)
+                    .onClick({ _ => this.closeAboutModal() })
+            }
+            .width(90.percent)
+            .padding(16)
+            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+            .borderRadius(18)
+            .borderWidth(1)
+            .borderColor(Color(DarkroomTheme.BORDER))
+            .alignItems(HorizontalAlign.Start)
+            // Absorb card taps so tapping inside the modal doesn't dismiss it
+            .onClick({ _ => () })
+        }
+        .width(100.percent)
+        .height(100.percent)
+        .backgroundColor(Color(0xC807080A))
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .onClick({ _ => this.closeAboutModal() })
+    }
+
     func build() {
         Stack(alignContent: Alignment.TopStart) {
             Column {
@@ -3776,6 +5681,14 @@ class EntryView {
 
             if (this.cameraModalOpen) {
                 buildRangefinderCameraOverlay()
+            }
+
+            if (this.isExporting) {
+                buildExportProgressOverlay()
+            }
+
+            if (this.aboutModalOpen) {
+                buildAboutModalOverlay()
             }
         }
         .width(100.percent)

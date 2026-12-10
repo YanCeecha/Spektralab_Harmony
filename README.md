@@ -6,7 +6,8 @@ HarmonyOS NEXT 原生胶片与暗房印相模拟应用，使用 **仓颉（Cangj
 > - 交互预览延迟（12.6MP 实拍照片）：**402–624 ms**（相比初版 6432 ms 提速 **10×**）
 > - 全分辨率相册导出实测：**3072 × 4096（4.74 MB）**，写入 Display P3 / sRGB ICC 并直接置顶华为图库
 > - 16-bit 相机 RAW/DNG 解码：交叉编译 **LibRaw 0.22.2**，支持 ProPhoto RGB 线性 16-bit 解码、Bradford 色域分屏对比与全量 EXIF/日期后背自动读取
-> - 引擎自检（81 波长 Vulkan Smoke Test）：`{"ok":true, "gpu":"Maleoon 920C", "maxStorageMB":1024, "outputColorSpace":"Display P3", "rawDecoder":"LibRaw 0.22.2 (16-bit Linear ProPhoto)"}`
+> - 引擎自检（81 波长 Vulkan Smoke Test）：`{"ok":true, "gpu":"Maleoon 920C", "vulkan":"1.3.309", "maxStorageMB":1024, "elapsedMs":158.94, "outputColorSpace":"Display P3", "rawDecoder":"LibRaw 0.22.2 (16-bit Linear ProPhoto)"}`
+> - 全阶段联调验收（M1–M5）：16-bit 无损 TIFF 归档（`6,144,316` 字节 `1280×800`）、2 帧整卷批量入库、旁轴相机 `960×1280` 实拍直出、130 份胶片动态检索与星标收藏全部通过，详见 [docs/v2_integration_report.md](docs/v2_integration_report.md)
 
 ---
 
@@ -27,6 +28,8 @@ HarmonyOS NEXT 原生胶片与暗房印相模拟应用，使用 **仓颉（Cangj
 - **「碰一碰」递胶卷与系统卡片分享（ShareKit）**：挂载 `harmonyShare.on('knockShare')` 与 `systemShare.ShareController`，一键递出带 Display P3 成片缩略图与完整物理配方的 `.spkfilm` 胶卷卡片，接收端一键自动装卷并入库。
 - **纯仓颉原生「双轨物理胶片相机」**：`kit.CameraKit` + 零拷贝 NDK `OH_ImageReceiverNative` 实时胶片取景器（叠加 `ohos.sensor` Lux/EV 测光表，机械快门直出 81 波长 Vulkan 物理暗房），并行集成华为免权限 `@ohos.multimedia.cameraPicker` XMAGE 原画直拍通道。
 - **无服务器跨端分布式配方同步**：基于纯仓颉 `ohos.data.distributed_kv_store`（`spektralab_recipes_kv`, `autoSync: true`），同一华为账号下手机/平板/PC 自动同步自定义胶片配方库。
+- **完整 130 份实测胶片/相纸目录与星标收藏**：启动自动扫描 121 款实测胶片 + 9 款相纸，支持实时关键词搜索、`★ 收藏` 分类与持久化星标置顶。
+- **全分辨率实时进度条、16-bit 无损归档与整卷导出**：接入 `spk_progress` 实时冲印阶段/进度浮层与一键 `spk_cancel` 中断；支持 **真 16-bit/通道未压缩 RGB TIFF 无损归档**（`DocumentViewPicker.save` 零权限保存至「文件管理」）及 **一卷多图整卷批量导出**。
 - **机械线性马达触感**：原生桥接 `libohvibrator.z.so`（`OH_Vibrator_PlayVibration`），在切卷、分屏过中线、滑块落点与导出完成时提供克制微震动。
 
 ### 3. 沉浸式暗房 UI 与完整光学工具箱
@@ -63,13 +66,16 @@ Spektralab_Harmony/
 │   │   └── ffi/spk_ffi.cj                # 零 NAPI 仓颉 @C / foreign func 绑定层
 │   └── cpp/
 │       ├── CMakeLists.txt                # OHOS arm64-v8a 双动态库构建
-│       └── src/spk_ohos_io.cpp           # NDK ImageKit 编解码、EXIF、RGB64 直方图、震动、字体映射、fd 拷贝
+│       └── src/spk_ohos_io.cpp           # NDK ImageKit/LibRaw 16-bit RAW、Display P3 ICC、零拷贝相机接收器、130 配置扫描、16-bit TIFF 写入
 ├── third_party/SpektraLab/               # 上游 C++20/Vulkan 引擎 Git Submodule（只读不改）
 ├── scripts/
+│   ├── setup_libraw.ps1                  # 官方 LibRaw 0.22.2 SHA-256 校验拉取脚本（至 gitignored tools/deps/）
 │   ├── compile_shaders.ps1               # 65 个 .comp -> Vulkan 1.0 .spv 与资源同步脚本
 │   └── build_hap.ps1                     # DevEco + Cangjie SDK 一键签名构建脚本
 └── docs/
+    ├── plan.md                           # V2.x–V4.x 长期演进总纲（全场景补齐、UI 美学重塑与自研光学引擎）
     ├── v2_plan_list.md                   # V2.0 完整功能路线图与真机验收进度
+    ├── v2_integration_report.md          # V2.0 M1–M5 全阶段真机联调验收报告
     └── implementation_plan.md            # V1 MVP 架构调研与实施方案归档
 ```
 
@@ -106,6 +112,7 @@ Spektralab_Harmony/
 | **物理模型与实测胶片/相纸光谱数据** | [`andreavolpato/spektrafilm`](https://github.com/andreavolpato/spektrafilm)（经由 `SpektraLab/engine/resources` 引入） | `third_party/SpektraLab/engine/resources/` | **GPL-3.0-or-later**（代码） / **CC BY-SA 4.0**（光谱数据与配置文件） | 81 波长（380–780 nm）胶片乳剂、相纸、扫描仪与 minilab 实测物理参数 |
 | **SpektraLab 扩展胶片配置** | [`JamesQiu2005/SpektraLab`](https://github.com/JamesQiu2005/SpektraLab) | `third_party/SpektraLab/engine/resources_product/` | **GPL-3.0-or-later** | 黑白胶片（Tri-X / T-Max / HP5 / Delta / Acros II）、CineStill 800T、Portra NC/VC、Fujifilm/Kodak 经典卷与 Ilford Multigrade IV RC 相纸数据 |
 | **Vulkan 动态加载器** | [`zeux/volk`](https://github.com/zeux/volk)（上游内置） | `third_party/SpektraLab/engine/third_party/volk/` | **MIT** | 运行时动态 `dlopen("libvulkan.so")`，无静态 Vulkan loader 依赖 |
+| **相机 RAW 16-bit 线性解码库** | [`LibRaw/LibRaw`](https://github.com/LibRaw/LibRaw) | `0.22.2`（`scripts/setup_libraw.ps1` 按 SHA-256 拉取至 `tools/deps/`） | **LGPL-2.1**（或 CDDL-1.0） | OHOS `arm64-v8a` 静态交叉编译，支持 DNG/ARW/NEF/CR2/CR3/RAF 16-bit 线性 ProPhoto RGB 解码 |
 | **SPIR-V 着色器编译器（构建期）** | [`KhronosGroup/glslang`](https://github.com/KhronosGroup/glslang) | `16.7.0`（构建脚本自动拉取至 `tools/glslang/`） | **Apache-2.0 / BSD-3-Clause** | 构建期将 65 个 `.comp` 计算着色器编译为 `--target-env vulkan1.0` `.spv` |
 
 ### 许可合规说明
