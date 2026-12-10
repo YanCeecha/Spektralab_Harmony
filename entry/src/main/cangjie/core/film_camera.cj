@@ -295,7 +295,7 @@ public class RangefinderFilmCamera {
                         }
                     }
 
-                    sleep(Duration.millisecond * 33)
+                    sleep(Duration.millisecond * 10)
                 }
             }
         } catch (e: Exception) {
@@ -305,11 +305,11 @@ public class RangefinderFilmCamera {
         }
     }
 
-    public func triggerShutter(): Unit {
+    public func triggerShutter(framelineMode!: Int32 = 0): Unit {
         if (active.load() && !this.captureDirPath.isEmpty()) {
             let ts = DateTime.now().toUnixTimeStamp().toMilliseconds()
             let outPath = "${this.captureDirPath}/rangefinder_${ts}.jpg"
-            camReceiverRequestCapture(outPath)
+            camReceiverRequestCapture(outPath, framelineMode)
         }
     }
 

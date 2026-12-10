@@ -1269,8 +1269,15 @@ class EntryView {
                     { capturedUri: String =>
                         launch {
                             triggerHapticTick(18)
+                            let flLabel = if (this.cameraFramelineMode == 2) {
+                                "XPAN 65:24 宽幅底片"
+                            } else if (this.cameraFramelineMode == 1) {
+                                "50mm 标准画幅底片"
+                            } else {
+                                "35mm 全幅底片"
+                            }
                             this.closeRangefinderCamera()
-                            this.showToast("快门已触发 · 正在送入光学暗房显影...")
+                            this.showToast("${flLabel}已捕获 · 正在送入光学暗房显影...")
                             this.addAndOpenGalleryUri(capturedUri)
                         }
                     },
@@ -1313,7 +1320,7 @@ class EntryView {
         triggerHapticTick(16)
         this.cameraShutterFlash = true
         this.cameraStatusText = "快门捕获中 · 即将送入物理显影..."
-        this.rangefinderCamera.triggerShutter()
+        this.rangefinderCamera.triggerShutter(framelineMode: Int32(this.cameraFramelineMode))
         spawn {
             sleep(Duration.millisecond * 140)
             launch {
@@ -5447,18 +5454,18 @@ class EntryView {
 
                 // Optical Rangefinder Brightlines (35mm / 50mm / XPAN 65:24) + Coupled Focus Patch
                 Stack(alignContent: Alignment.Center) {
-                    // XPAN panoramic dark letterbox masks when frameline mode == 2
+                    // XPAN 65:24 panoramic dark letterbox masks matching exact captured 65:24 crop!
                     if (this.cameraFramelineMode == 2) {
                         Column {
                             Column {}
                                 .width(100.percent)
-                                .height(29.percent)
-                                .backgroundColor(Color(0xB8040507))
+                                .height(36.percent)
+                                .backgroundColor(Color(0xC8040507))
                             Blank()
                             Column {}
                                 .width(100.percent)
-                                .height(29.percent)
-                                .backgroundColor(Color(0xB8040507))
+                                .height(36.percent)
+                                .backgroundColor(Color(0xC8040507))
                         }
                         .width(100.percent)
                         .height(100.percent)
@@ -5507,8 +5514,8 @@ class EntryView {
                         .width(100.percent)
                         .justifyContent(FlexAlign.SpaceBetween)
                     }
-                    .width(if (this.cameraFramelineMode == 0) { 86.percent } else if (this.cameraFramelineMode == 1) { 64.percent } else { 92.percent })
-                    .height(if (this.cameraFramelineMode == 0) { 78.percent } else if (this.cameraFramelineMode == 1) { 58.percent } else { 40.percent })
+                    .width(if (this.cameraFramelineMode == 0) { 94.percent } else if (this.cameraFramelineMode == 1) { 70.percent } else { 96.percent })
+                    .height(if (this.cameraFramelineMode == 0) { 90.percent } else if (this.cameraFramelineMode == 1) { 70.percent } else { 28.percent })
                     .justifyContent(FlexAlign.SpaceBetween)
                     .alignItems(HorizontalAlign.Center)
                     .animationStart(AnimateParam(duration: 240, curve: Curve.FastOutSlowIn))

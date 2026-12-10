@@ -239,7 +239,7 @@ foreign {
         mirrorH: Int32,
         filmStyle: Int32
     ): Unit
-    func spk_ohos_cam_request_capture(outJpegPath: CString): Unit
+    func spk_ohos_cam_request_capture(outJpegPath: CString, framelineMode: Int32): Unit
     func spk_ohos_cam_poll_preview(
         lastSeq: UInt64,
         outRgba8: CPointer<UInt8>,
@@ -712,11 +712,11 @@ public func camReceiverUpdateConfig(rotationDeg: Int32, mirrorH: Bool, filmStyle
     }
 }
 
-public func camReceiverRequestCapture(outJpegPath: String): Unit {
+public func camReceiverRequestCapture(outJpegPath: String, framelineMode: Int32): Unit {
     unsafe {
         let cPath = LibC.mallocCString(outJpegPath)
         try {
-            spk_ohos_cam_request_capture(cPath)
+            spk_ohos_cam_request_capture(cPath, framelineMode)
         } finally {
             LibC.free(cPath)
         }

@@ -231,7 +231,9 @@ void spk_ohos_cam_update_config(
     int32_t film_style
 );
 
-void spk_ohos_cam_request_capture(const char* out_jpeg_path);
+/* Request full-res shutter capture with physical rangefinder frameline crop:
+ * frameline_mode: 0 = 35mm (full frame), 1 = 50mm (center 70%x70% optical crop), 2 = XPAN (65:24 panorama). */
+void spk_ohos_cam_request_capture(const char* out_jpeg_path, int32_t frameline_mode);
 
 /* Poll latest preview RGBA8888 frame if frame sequence > last_seq.
  * Returns new frame sequence (>0) when copied, or 0 if no new frame is ready yet. */
