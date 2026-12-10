@@ -54,6 +54,16 @@ typedef struct {
     int32_t force_cpu;            /* 0 = auto Vulkan Compute GPU, 1 = force CPU SIMD (benchmark) */
 } LumenRenderParams;
 
+typedef struct {
+    double upload_ms;        /* Source fp16x4 pack & upload (0.0 when fingerprint cache hits) */
+    double gpu_exec_ms;      /* Pure vkQueueSubmit + vkWaitForFences GPU compute execution */
+    double readback_ms;      /* vkInvalidateMappedMemoryRanges + memcpy dstOut + hist norm */
+    uint32_t src_mem_flags;  /* VkMemoryPropertyFlags of srcBuf */
+    uint32_t glow_mem_flags; /* VkMemoryPropertyFlags of hal/dif/tmp */
+    uint32_t dst_mem_flags;  /* VkMemoryPropertyFlags of dstBuf */
+    int32_t cache_hit;       /* 1 if source fp16x4 upload was skipped via fingerprint cache */
+} LumenGpuProfile;
+
 /* Engine metadata & Vulkan GPU status */
 const char* lumen_version(void);
 uint32_t lumen_preset_count(void);
@@ -61,6 +71,8 @@ int32_t lumen_get_preset_info(uint32_t index, LumenPresetInfo* out_info);
 int32_t lumen_vulkan_ready(void);
 const char* lumen_vulkan_gpu_name(void);
 int32_t lumen_last_render_used_gpu(void);
+void lumen_last_gpu_profile(LumenGpuProfile* out_profile);
+void lumen_vulkan_trim_buffers(void);
 
 /* Render clean-room LumenOptics optical pipeline to RGBA16 (0..65535) */
 int32_t lumen_render_f32_to_rgba16(

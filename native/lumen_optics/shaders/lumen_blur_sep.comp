@@ -1,58 +1,72 @@
 #version 450
+precision mediump float;
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InBuf {
-    vec4 inRgba[];
+    highp uvec2 inHalf4[];
 };
 
 layout(std430, binding = 1) writeonly buffer OutBuf {
-    vec4 outRgba[];
+    highp uvec2 outHalf4[];
 };
 
 layout(push_constant) uniform BlurPush {
-    uint gw;
-    uint gh;
-    int radius;
-    uint axis; // 0 = horizontal, 1 = vertical
+    highp uint gw;
+    highp uint gh;
+    highp int radius;
+    highp uint axis; // 0 = horizontal, 1 = vertical
 } pc;
 
+vec3 loadHalf3(highp uint idx) {
+    highp uvec2 p = inHalf4[idx];
+    vec2 rg = unpackHalf2x16(p.x);
+    vec2 ba = unpackHalf2x16(p.y);
+    return vec3(rg.x, rg.y, ba.x);
+}
+
 void main() {
-    uint x = gl_GlobalInvocationID.x;
-    uint y = gl_GlobalInvocationID.y;
+    highp uint x = gl_GlobalInvocationID.x;
+    highp uint y = gl_GlobalInvocationID.y;
     if (x >= pc.gw || y >= pc.gh) return;
 
-    uint oi = y * pc.gw + x;
-    int r = pc.radius;
+    highp uint oi = y * pc.gw + x;
+    highp int r = pc.radius;
     if (r <= 0) {
-        outRgba[oi] = inRgba[oi];
+        outHalf4[oi] = inHalf4[oi];
         return;
     }
 
-    int stride = (r > 6) ? 2 : 1;
-    vec3 acc = vec3(0.0);
-    float wSum = 0.0;
+    // Symmetric 2-tap paired separable tent-Gaussian blur (cuts loop iterations & weight math in HALF!)
+    highp int stride = (r > 5) ? 2 : 1;
+    vec3 acc = loadHalf3(oi) * 1.15;
+    float wSum = 1.15;
     float invR = 1.0 / float(r + 1);
 
     if (pc.axis == 0u) {
-        int maxX = int(pc.gw) - 1;
-        uint rowBase = y * pc.gw;
-        for (int k = -r; k <= r; k += stride) {
-            int sx = clamp(int(x) + k, 0, maxX);
-            float w = 1.0 - abs(float(k)) * invR;
-            w = w * w + 0.15;
-            acc += inRgba[rowBase + uint(sx)].xyz * w;
-            wSum += w;
+        highp int maxX = int(pc.gw) - 1;
+        highp int ix = int(x);
+        highp uint rowBase = y * pc.gw;
+        for (highp int k = stride; k <= r; k += stride) {
+            float t = 1.0 - float(k) * invR;
+            float w = t * t + 0.15;
+            highp int xL = max(0, ix - k);
+            highp int xR = min(maxX, ix + k);
+            acc += (loadHalf3(rowBase + uint(xL)) + loadHalf3(rowBase + uint(xR))) * w;
+            wSum += w + w;
         }
     } else {
-        int maxY = int(pc.gh) - 1;
-        for (int k = -r; k <= r; k += stride) {
-            int sy = clamp(int(y) + k, 0, maxY);
-            float w = 1.0 - abs(float(k)) * invR;
-            w = w * w + 0.15;
-            acc += inRgba[uint(sy) * pc.gw + x].xyz * w;
-            wSum += w;
+        highp int maxY = int(pc.gh) - 1;
+        highp int iy = int(y);
+        for (highp int k = stride; k <= r; k += stride) {
+            float t = 1.0 - float(k) * invR;
+            float w = t * t + 0.15;
+            highp int yU = max(0, iy - k);
+            highp int yD = min(maxY, iy + k);
+            acc += (loadHalf3(uint(yU) * pc.gw + x) + loadHalf3(uint(yD) * pc.gw + x)) * w;
+            wSum += w + w;
         }
     }
 
-    outRgba[oi] = vec4(acc / max(wSum, 1e-5), 0.0);
+    vec3 res = acc / max(wSum, 1e-4);
+    outHalf4[oi] = uvec2(packHalf2x16(res.xy), packHalf2x16(vec2(res.z, 0.0)));
 }

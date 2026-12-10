@@ -653,7 +653,7 @@ static int32_t renderInternal(
 extern "C" {
 
 const char* lumen_version(void) {
-    return "LumenOptics 3.6.0-cleanroom (4-Pass Vulkan 1.3 Compute GPU + In-Shader Histogram)";
+    return "LumenOptics 3.7.0-cleanroom (FP16 4-Pass Vulkan 1.3 Compute + SharedMem Hist)";
 }
 
 uint32_t lumen_preset_count(void) {
@@ -678,6 +678,14 @@ const char* lumen_vulkan_gpu_name(void) {
 
 int32_t lumen_last_render_used_gpu(void) {
     return gLastRenderUsedGpu.load();
+}
+
+void lumen_last_gpu_profile(LumenGpuProfile* out_profile) {
+    lumen::lumenVulkanGetLastProfile(out_profile);
+}
+
+void lumen_vulkan_trim_buffers(void) {
+    lumen::lumenVulkanTrimBuffers();
 }
 
 int32_t lumen_render_f32_to_rgba16(

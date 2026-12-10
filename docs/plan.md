@@ -89,10 +89,10 @@
   - 新增 100% 洁净室 GLSL 450 → SPIR-V **Vulkan 1.3 Compute 后端**（[lumen_film.comp](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/shaders/lumen_film.comp) + [lumen_vulkan.cpp](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/src/lumen_vulkan.cpp)，运行时直连 `libvulkan.so`，零 `volk` 依赖），nova 14 Pro `Maleoon 920C` 实测 `1280×800` 渲染仅需 **`18.0 ms`（55.5 FPS，对比 6 核 CPU SIMD 提速 6.4×、对比旧上游引擎提速 67×–90×）**！
 - [x] **V3.5（自研引擎默认旗舰化与全链路功能闭环 — 已完成真机验收，暂存本地不推 GitHub）**：
   - `LumenOptics V3.5` 已成为默认主引擎（`LUMEN GPU ⚡` 实时状态徽标 + Tab 5 一键 GPU/CPU 性能对决），完整内置洁净室 135/120/XPAN/拍立得齿孔片门与 90 年代红橙石英日期后背（同开实测 `19.9 ms`），并保留旧 81-nm 引擎 A/B 切换待最终商业发布时一键物理剥离 `third_party/SpektraLab`。
-- [x] **V3.6（3.x 极限性能优化 — 4-Pass 全 GPU + `fp16x4`/`DEVICE_LOCAL`/`HOST_CACHED` + 实时代理与零分配缓冲，已真机实测通过，暂存本地不推 GitHub）**：
-  - 全链路迁入单 `VkCommandBuffer` 4-Pass 全 GPU 驻留（光晕提取、可分离模糊、向量化 `exp2`/`log2` 乳剂与 `shared uint sHist[256]` 共享内存直方图，彻底消除 CPU 辉光与直方图扫描）；
-  - 访存升级为 `fp16x4` 64-bit 合并读取 + 纯 `DEVICE_LOCAL` `vec4` 辉光显存 + `HOST_CACHED` 缓存回读，叠加 `≤1280px` 抗锯齿实时代理与零分配乒乓双缓冲；
-  - Huawei nova 14 Pro（`Maleoon 920C`）实测：**`1280×800` 实时飙至 `8.7 ms`（115 FPS，相对 CPU 提速 `13.5×`，相对旧上游引擎暴涨 `138×–187×`）**；**`3840×2400` 9.2MP 高清仅 `46.4 ms`（21.5 FPS，相对 CPU 提速 `21.7×`）**（详见 [v3_lumen_report.md](v3_lumen_report.md)）。
+- [x] **V3.6 / V3.7（3.x 极限性能压测与 FP16 双发算力突破 — 已真机实测通过，暂存本地不推 GitHub）**：
+  - V3.6 全链路迁入单 `VkCommandBuffer` 4-Pass 全 GPU 驻留 + `shared uint sHist[256]` 共享内存直方图 + `fp16x4`/`HOST_CACHED` 显存优化 + `≤1280px` 实时代理与零分配乒乓双缓冲；
+  - V3.7 引入全管线 `mediump` FP16 双发 ALU、零超越函数多项式 EOTF/OETF（保留 16-bit TIFF 精确 IEC）、单哈希 RGB 银盐颗粒与对称双抽头 `fp16x4` 辉光模糊，并内置 5 维极限压测与微秒级阶段剖析器；
+  - Huawei nova 14 Pro（`Maleoon 920C`）实测：**300 帧 `1280×800` 中位 `9.04 ms`（`110.6 FPS`，峰值 `4.55 ms` / `220 FPS`，温漂从 `+31.6%` 降至 `+17.0%`）**、**全 36 滤镜 `8.17–11.99 ms`**、**满特效+片门+日期 `9.88 ms`（`101.2 FPS`）**、**`9.2MP` `40.66 ms`（`26.2×` CPU）**、**`12.6MP 16-bit` `43.20 ms`**、**`24.0MP DSLR` `78.4 ms`（`306.0 MPix/s`）**（详见 [lumen_performance_report.md](lumen_performance_report.md)）。
 
 ---
 

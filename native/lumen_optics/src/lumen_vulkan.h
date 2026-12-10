@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "lumen_optics.h"
+
 namespace lumen {
 
 // Exact std140 UBO layout mirror of shaders/lumen_film.comp & lumen_glow_extract.comp
@@ -44,6 +46,8 @@ struct LumenBlurRadii {
 
 bool lumenVulkanIsReady();
 const char* lumenVulkanDeviceName();
+void lumenVulkanGetLastProfile(LumenGpuProfile* outProfile);
+void lumenVulkanTrimBuffers();
 
 // 100% GPU-Resident 4-Pass Single-CommandBuffer Vulkan 1.3 Compute Dispatch:
 //   Pass 1: Quarter-res glow extract on GPU (zero CPU downsample/powf)

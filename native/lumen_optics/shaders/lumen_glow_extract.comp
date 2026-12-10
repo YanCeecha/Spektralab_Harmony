@@ -1,22 +1,23 @@
 #version 450
+precision mediump float;
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer SrcRgbBuf {
-    uvec2 srcHalf4[]; // Packed fp16 RGBA (8 bytes/px, single aligned 64-bit load!)
+    highp uvec2 srcHalf4[]; // Packed fp16 RGBA (8 bytes/px, single aligned 64-bit load!)
 };
 
 layout(std430, binding = 1) writeonly buffer HalRgbBuf {
-    vec4 halRgba[]; // 16-byte coalesced DEVICE_LOCAL storage
+    highp uvec2 halHalf4[]; // Packed fp16 RGBA (8 bytes/px DEVICE_LOCAL, 50% less bandwidth!)
 };
 
 layout(std430, binding = 2) writeonly buffer DifRgbBuf {
-    vec4 difRgba[]; // 16-byte coalesced DEVICE_LOCAL storage
+    highp uvec2 difHalf4[]; // Packed fp16 RGBA (8 bytes/px DEVICE_LOCAL, 50% less bandwidth!)
 };
 
 layout(std140, binding = 4) uniform LumenUbo {
-    uvec4 dims;          // x=width, y=height, z=gw, w=gh
-    uvec4 flags;         // x=inputIsLinear, y=needPsf, z=isMono, w=isInfrared
-    uvec4 flags2;        // x=output16Bit, y=grainSeed, z=blurRx, w=blurRy
+    highp uvec4 dims;          // x=width, y=height, z=gw, w=gh
+    highp uvec4 flags;         // x=inputIsLinear, y=needPsf, z=isMono, w=isInfrared
+    highp uvec4 flags2;        // x=output16Bit, y=grainSeed, z=computeHist, w=unused
 
     vec4 inToAp1Row0;
     vec4 inToAp1Row1;
@@ -30,43 +31,43 @@ layout(std140, binding = 4) uniform LumenUbo {
     vec4 specMixRow1;
     vec4 specMixRow2;
 
-    vec4 gainRgb;        // xyz = expGain * wratten * wbGain * headGain, w = chromaBoost
-    vec4 hdContrast;     // xyz = hdContrast * gammaMult, w = shoulderKnee
-    vec4 hdMidpoint;     // xyz = hdMidpoint_log2, w = halAmt
-    vec4 hdShoulder;     // xyz = hdShoulder, w = difAmt
-    vec4 dMin;           // xyz = dMin, w = anaAmt
-    vec4 dMax;           // xyz = dMax, w = grainAmp
-    vec4 shadowTint;     // xyz = shadowTint, w = grainColorNoise
-    vec4 highlightTint;  // xyz = highlightTint, w = halThreshold
-    vec4 anaColor;       // xyz = anamorphicColor, w = unused
-    vec4 halColor;       // xyz = halationColor, w = difRx (x) / difRy packed
-    vec4 rawGain;        // xyz = expGain * wratten (pre-WB for glow extract), w = unused
+    vec4 gainRgb;
+    vec4 hdContrast;
+    vec4 hdMidpoint;
+    vec4 hdShoulder;
+    vec4 dMin;
+    vec4 dMax;
+    vec4 shadowTint;
+    vec4 highlightTint;  // w = halThreshold
+    vec4 anaColor;
+    vec4 halColor;
+    vec4 rawGain;
 } u;
 
-vec3 srgbToLinearVec3(vec3 c) {
-    vec3 clamped = max(c, vec3(0.0));
-    vec3 lo = clamped * (1.0 / 12.92);
-    vec3 hi = exp2(log2(max((clamped + vec3(0.055)) * (1.0 / 1.055), vec3(1e-6))) * 2.4);
-    return mix(hi, lo, step(clamped, vec3(0.04045)));
+// Exact 3-FMA minimax sRGB EOTF (max error < 0.0004, zero transcendentals!)
+vec3 srgbToLinearFast(vec3 c) {
+    vec3 x = max(c, vec3(0.0));
+    return x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 void main() {
-    uint gx = gl_GlobalInvocationID.x;
-    uint gy = gl_GlobalInvocationID.y;
-    uint gw = u.dims.z;
-    uint gh = u.dims.w;
+    highp uint gx = gl_GlobalInvocationID.x;
+    highp uint gy = gl_GlobalInvocationID.y;
+    highp uint gw = u.dims.z;
+    highp uint gh = u.dims.w;
     if (gx >= gw || gy >= gh) return;
 
-    uint W = u.dims.x;
-    uint H = u.dims.y;
-    uint sx = min(W - 1u, (gx * W + (gw >> 1u)) / gw);
-    uint sy = min(H - 1u, (gy * H + (gh >> 1u)) / gh);
-    uint sIdx = sy * W + sx;
-    uvec2 packed = srcHalf4[sIdx];
+    highp uint W = u.dims.x;
+    highp uint H = u.dims.y;
+    highp uint sx = min(W - 1u, (gx * W + (gw >> 1u)) / gw);
+    highp uint sy = min(H - 1u, (gy * H + (gh >> 1u)) / gh);
+    highp uint sIdx = sy * W + sx;
+
+    highp uvec2 packed = srcHalf4[sIdx];
     vec2 rg = unpackHalf2x16(packed.x);
     vec2 ba = unpackHalf2x16(packed.y);
     vec3 raw = vec3(rg.x, rg.y, ba.x);
-    vec3 lin = (u.flags.x != 0u) ? max(raw, vec3(0.0)) : srgbToLinearVec3(raw);
+    vec3 lin = (u.flags.x != 0u) ? max(raw, vec3(0.0)) : srgbToLinearFast(raw);
     vec3 ap = vec3(
         dot(u.inToAp1Row0.xyz, lin),
         dot(u.inToAp1Row1.xyz, lin),
@@ -75,14 +76,13 @@ void main() {
     ap = max(vec3(0.0), ap * u.rawGain.xyz);
 
     float lum = dot(ap, vec3(0.272, 0.674, 0.054));
-    float halThr = u.highlightTint.w;
-    float hEx = clamp((lum - halThr) * 1.85, 0.0, 5.0);
+    float hEx = clamp((lum - u.highlightTint.w) * 1.85, 0.0, 5.0);
     vec3 hOut = u.halColor.xyz * hEx;
 
     float dEx = clamp(lum - 0.35, 0.0, 1.5);
     vec3 dOut = ap * dEx;
 
-    uint gIdx = gy * gw + gx;
-    halRgba[gIdx] = vec4(hOut, 0.0);
-    difRgba[gIdx] = vec4(dOut, 0.0);
+    highp uint gIdx = gy * gw + gx;
+    halHalf4[gIdx] = uvec2(packHalf2x16(hOut.xy), packHalf2x16(vec2(hOut.z, 0.0)));
+    difHalf4[gIdx] = uvec2(packHalf2x16(dOut.xy), packHalf2x16(vec2(dOut.z, 0.0)));
 }

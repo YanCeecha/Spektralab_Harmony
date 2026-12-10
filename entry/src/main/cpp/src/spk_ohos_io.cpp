@@ -3459,7 +3459,9 @@ int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
 
     uint32_t hist256[256] = {0};
 
-    // 1. Live Interactive Tier: 1280x800 (1.02 MP) — 4-Pass GPU + In-Shader Histogram vs 6-Core CPU
+    // =========================================================================
+    // SUITE A: 1280x800 (1.02 MP) 300-Frame Sustained Interactive Burst + Stage Breakdown
+    // =========================================================================
     const uint32_t lw = 1280u, lh = 800u;
     spk_ohos_decoded_image liveSample{};
     if (spk_ohos_generate_sample_f32(lw, lh, &liveSample) != 0) {
@@ -3468,46 +3470,233 @@ int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
     }
     std::vector<uint8_t> liveDst(static_cast<size_t>(lw) * lh * 4u);
     lp.force_cpu = 0;
-    double gpuWarm = 0.0, liveGpuMs = 9999.0;
+    double gpuWarm = 0.0;
     lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &gpuWarm);
-    for (int i = 0; i < 3; ++i) {
-        double m = 0.0;
-        lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &m);
-        if (m < liveGpuMs) liveGpuMs = m;
-    }
     int32_t gpuUsed = lumen_last_render_used_gpu();
 
+    constexpr int kBurstN = 300;
+    std::vector<double> burstMs;
+    burstMs.reserve(kBurstN);
+    double sumUp = 0.0, sumExec = 0.0, sumRb = 0.0;
+    double sumFirst50 = 0.0, sumLast50 = 0.0;
+    LumenGpuProfile lastProf{};
+
+    for (int i = 0; i < kBurstN; ++i) {
+        lp.exposure_ev = -0.8f + 1.6f * (static_cast<float>(i % 40) / 39.0f);
+        lp.halation_amount = 0.6f + 1.4f * (static_cast<float>(i % 25) / 24.0f);
+        lp.grain_seed = 2026081u + static_cast<uint32_t>(i);
+        double m = 0.0;
+        lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &m);
+        lumen_last_gpu_profile(&lastProf);
+        burstMs.push_back(m);
+        sumUp += lastProf.upload_ms;
+        sumExec += lastProf.gpu_exec_ms;
+        sumRb += lastProf.readback_ms;
+        if (i < 50) sumFirst50 += m;
+        if (i >= kBurstN - 50) sumLast50 += m;
+    }
+    std::sort(burstMs.begin(), burstMs.end());
+    const double aMin = burstMs.front();
+    const double aMed = burstMs[kBurstN / 2];
+    const double aP95 = burstMs[(kBurstN * 95) / 100];
+    const double aP99 = burstMs[(kBurstN * 99) / 100];
+    const double aMax = burstMs.back();
+    const double aFirst50 = sumFirst50 / 50.0;
+    const double aLast50 = sumLast50 / 50.0;
+    const double thermalDriftPct = (aFirst50 > 0.01) ? ((aLast50 - aFirst50) / aFirst50 * 100.0) : 0.0;
+    const double avgUp = sumUp / kBurstN;
+    const double avgExec = sumExec / kBurstN;
+    const double avgRb = sumRb / kBurstN;
+
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "[EXTREME-A] 1280x800 300f Burst: min=%{public}.2f med=%{public}.2f p95=%{public}.2f p99=%{public}.2f max=%{public}.2f ms (%{public}.1f FPS med) | first50=%{public}.2f last50=%{public}.2f drift=%{public}+.1f%%",
+                 aMin, aMed, aP95, aP99, aMax, 1000.0 / std::max(0.1, aMed), aFirst50, aLast50, thermalDriftPct);
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "[EXTREME-STAGE] 1280x800 Avg Breakdown: upload=%{public}.3fms (hit=%{public}d) | gpuExec=%{public}.2fms | readback=%{public}.2fms | memFlags src=0x%{public}x glow=0x%{public}x dst=0x%{public}x",
+                 avgUp, lastProf.cache_hit, avgExec, avgRb,
+                 lastProf.src_mem_flags, lastProf.glow_mem_flags, lastProf.dst_mem_flags);
+
+    // =========================================================================
+    // SUITE B: All-36-Presets Full Catalog Sweep (36 x 1280x800)
+    // =========================================================================
+    lp.exposure_ev = 0.0f;
+    lp.halation_amount = 1.0f;
+    const uint32_t nPresets = lumen_preset_count();
+    std::vector<double> presetMs;
+    presetMs.reserve(nPresets);
+    double slowMs = 0.0;
+    std::string slowId = "none";
+    for (uint32_t pi = 0; pi < nPresets; ++pi) {
+        LumenPresetInfo info{};
+        if (lumen_get_preset_info(pi, &info) != 0) continue;
+        lp.preset_id = info.id;
+        double m = 0.0;
+        lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &m);
+        presetMs.push_back(m);
+        if (m > slowMs) { slowMs = m; slowId = info.id; }
+    }
+    std::sort(presetMs.begin(), presetMs.end());
+    const double bMin = presetMs.empty() ? 0.0 : presetMs.front();
+    const double bMed = presetMs.empty() ? 0.0 : presetMs[presetMs.size() / 2];
+    const double bMax = presetMs.empty() ? 0.0 : presetMs.back();
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "[EXTREME-B] All-%{public}u-Presets Sweep (1280x800): min=%{public}.2f med=%{public}.2f max=%{public}.2f ms (slowest=%{public}s)",
+                 nPresets, bMin, bMed, bMax, slowId.c_str());
+
+    // =========================================================================
+    // SUITE C: Worst-Case Full-Stack (Max Halation 3.0 + Max Diffusion 1.5 + Grain 2.0 + 135 Gate + Date)
+    // =========================================================================
+    lp.preset_id = "chromatic_halation";
+    lp.halation_amount = 3.0f;
+    lp.diffusion_amount = 1.5f;
+    lp.grain_amount = 2.0f;
+    lp.overscan_active = 1;
+    lp.overscan_format = "135";
+    lp.date_imprint_active = 1;
+    lp.date_imprint_text = "'26 12 10";
+    double worstMs = 0.0;
+    lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &worstMs);
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "[EXTREME-C] Worst-Case Full-Stack (1280x800 MaxGlow+Gate+Date+Hist): %{public}.2f ms (%{public}.1f FPS)",
+                 worstMs, 1000.0 / std::max(0.1, worstMs));
+
+    // Reset standard flags & measure 6-core CPU baseline on 1280x800
+    lp.halation_amount = 1.0f;
+    lp.diffusion_amount = 0.25f;
+    lp.grain_amount = 1.0f;
+    lp.overscan_active = 0;
+    lp.date_imprint_active = 0;
     lp.force_cpu = 1;
     double liveCpuMs = 0.0;
     lumen_render_f32_to_rgba8(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), &liveCpuMs);
     spk_ohos_free_decoded(&liveSample);
+    liveDst.clear();
+    liveDst.shrink_to_fit();
 
-    // 2. High-Res 4K+ Tier: 3840x2400 (9.2 MP) — 4-Pass GPU vs 6-Core CPU
-    const uint32_t hw = 3840u, hh = 2400u;
-    spk_ohos_decoded_image hiSample{};
-    double hiGpuMs = 0.0, hiCpuMs = 0.0;
-    if (spk_ohos_generate_sample_f32(hw, hh, &hiSample) == 0) {
-        std::vector<uint8_t> hiDst(static_cast<size_t>(hw) * hh * 4u);
-        lp.force_cpu = 0;
-        double hiWarm = 0.0;
-        lumen_render_f32_to_rgba8_hist(hiSample.rgb_f32, hw, hh, &lp, hiDst.data(), hist256, &hiWarm);
-        lumen_render_f32_to_rgba8_hist(hiSample.rgb_f32, hw, hh, &lp, hiDst.data(), hist256, &hiGpuMs);
-        lp.force_cpu = 1;
-        lumen_render_f32_to_rgba8(hiSample.rgb_f32, hw, hh, &lp, hiDst.data(), &hiCpuMs);
-        spk_ohos_free_decoded(&hiSample);
+    // =========================================================================
+    // SUITE D: Ultra-HD Scaling Ladder (2.3MP -> 9.2MP 20f Burst -> 12.6MP RGBA8/16 -> 24.0MP DSLR RAW!)
+    // =========================================================================
+    lp.force_cpu = 0;
+
+    // D1: 1920x1200 (2.3 MP)
+    double fhdGpuMs = 0.0;
+    {
+        spk_ohos_decoded_image s{};
+        if (spk_ohos_generate_sample_f32(1920u, 1200u, &s) == 0) {
+            std::vector<uint8_t> d(1920u * 1200u * 4u);
+            double w0 = 0.0;
+            lumen_render_f32_to_rgba8_hist(s.rgb_f32, 1920u, 1200u, &lp, d.data(), hist256, &w0);
+            lumen_render_f32_to_rgba8_hist(s.rgb_f32, 1920u, 1200u, &lp, d.data(), hist256, &fhdGpuMs);
+            LumenGpuProfile p{}; lumen_last_gpu_profile(&p);
+            OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                         "[EXTREME-D1] 1920x1200 (2.3MP): %{public}.2f ms (%{public}.1f FPS | exec=%{public}.2f rb=%{public}.2f | %{public}.1f MPix/s)",
+                         fhdGpuMs, 1000.0 / std::max(0.1, fhdGpuMs), p.gpu_exec_ms, p.readback_ms, 2.304 / (fhdGpuMs / 1000.0));
+            spk_ohos_free_decoded(&s);
+        }
     }
 
-    double liveSpeedup = (liveGpuMs > 0.1) ? (liveCpuMs / liveGpuMs) : 1.0;
-    double liveFps = (liveGpuMs > 0.1) ? (1000.0 / liveGpuMs) : 0.0;
-    double hiSpeedup = (hiGpuMs > 0.1) ? (hiCpuMs / hiGpuMs) : 1.0;
+    // D2: 3840x2400 (9.2 MP 4K+ — 20-frame burst)
+    double k4MedMs = 0.0, k4P99Ms = 0.0, k4CpuMs = 0.0;
+    {
+        const uint32_t hw = 3840u, hh = 2400u;
+        spk_ohos_decoded_image s{};
+        if (spk_ohos_generate_sample_f32(hw, hh, &s) == 0) {
+            std::vector<uint8_t> d(static_cast<size_t>(hw) * hh * 4u);
+            double w0 = 0.0;
+            lumen_render_f32_to_rgba8_hist(s.rgb_f32, hw, hh, &lp, d.data(), hist256, &w0);
+            std::vector<double> b4k;
+            double sExec = 0.0, sRb = 0.0;
+            for (int i = 0; i < 20; ++i) {
+                lp.grain_seed = 9000u + static_cast<uint32_t>(i);
+                double m = 0.0;
+                lumen_render_f32_to_rgba8_hist(s.rgb_f32, hw, hh, &lp, d.data(), hist256, &m);
+                LumenGpuProfile p{}; lumen_last_gpu_profile(&p);
+                b4k.push_back(m);
+                sExec += p.gpu_exec_ms;
+                sRb += p.readback_ms;
+            }
+            std::sort(b4k.begin(), b4k.end());
+            k4MedMs = b4k[10];
+            k4P99Ms = b4k.back();
+            lp.force_cpu = 1;
+            lumen_render_f32_to_rgba8(s.rgb_f32, hw, hh, &lp, d.data(), &k4CpuMs);
+            lp.force_cpu = 0;
+            OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                         "[EXTREME-D2] 3840x2400 (9.2MP 20f): med=%{public}.2f max=%{public}.2f ms (%{public}.1f FPS | exec=%{public}.2f rb=%{public}.2f | %{public}.1f MPix/s) vs CPU=%{public}.1fms (%{public}.1fx)",
+                         k4MedMs, k4P99Ms, 1000.0 / std::max(0.1, k4MedMs), sExec / 20.0, sRb / 20.0,
+                         9.216 / (k4MedMs / 1000.0), k4CpuMs, k4CpuMs / std::max(0.1, k4MedMs));
+            spk_ohos_free_decoded(&s);
+        }
+    }
+
+    // D3: 4096x3072 (12.6 MP Smartphone Full-Res — RGBA8 & 16-bit RGBA16 Export!)
+    double mp12Rgba8Ms = 0.0, mp12Rgba16Ms = 0.0;
+    {
+        const uint32_t w12 = 4096u, h12 = 3072u;
+        spk_ohos_decoded_image s{};
+        if (spk_ohos_generate_sample_f32(w12, h12, &s) == 0) {
+            {
+                std::vector<uint8_t> d8(static_cast<size_t>(w12) * h12 * 4u);
+                double w0 = 0.0;
+                lumen_render_f32_to_rgba8_hist(s.rgb_f32, w12, h12, &lp, d8.data(), hist256, &w0);
+                lumen_render_f32_to_rgba8_hist(s.rgb_f32, w12, h12, &lp, d8.data(), hist256, &mp12Rgba8Ms);
+                LumenGpuProfile p{}; lumen_last_gpu_profile(&p);
+                OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                             "[EXTREME-D3a] 4096x3072 (12.6MP RGBA8): %{public}.2f ms (exec=%{public}.2f rb=%{public}.2f | %{public}.1f MPix/s)",
+                             mp12Rgba8Ms, p.gpu_exec_ms, p.readback_ms, 12.583 / (mp12Rgba8Ms / 1000.0));
+            }
+            {
+                std::vector<uint16_t> d16(static_cast<size_t>(w12) * h12 * 4u);
+                double w0 = 0.0;
+                lumen_render_f32_to_rgba16(s.rgb_f32, w12, h12, &lp, d16.data(), &w0);
+                lumen_render_f32_to_rgba16(s.rgb_f32, w12, h12, &lp, d16.data(), &mp12Rgba16Ms);
+                LumenGpuProfile p{}; lumen_last_gpu_profile(&p);
+                OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                             "[EXTREME-D3b] 4096x3072 (12.6MP 16-bit RGBA16): %{public}.2f ms (exec=%{public}.2f rb=%{public}.2f | %{public}.1f MPix/s)",
+                             mp12Rgba16Ms, p.gpu_exec_ms, p.readback_ms, 12.583 / (mp12Rgba16Ms / 1000.0));
+            }
+            spk_ohos_free_decoded(&s);
+        }
+    }
+
+    // D4: 6000x4000 (24.0 MP Full-Frame DSLR RAW Ceiling Stress Test!)
+    double mp24WarmMs = 0.0, mp24ColdMs = 0.0, mp24Exec = 0.0, mp24Rb = 0.0, mp24Up = 0.0;
+    {
+        const uint32_t w24 = 6000u, h24 = 4000u;
+        spk_ohos_decoded_image s{};
+        if (spk_ohos_generate_sample_f32(w24, h24, &s) == 0) {
+            std::vector<uint8_t> d24(static_cast<size_t>(w24) * h24 * 4u);
+            lumen_render_f32_to_rgba8_hist(s.rgb_f32, w24, h24, &lp, d24.data(), hist256, &mp24ColdMs);
+            LumenGpuProfile pCold{}; lumen_last_gpu_profile(&pCold);
+            mp24Up = pCold.upload_ms;
+            lumen_render_f32_to_rgba8_hist(s.rgb_f32, w24, h24, &lp, d24.data(), hist256, &mp24WarmMs);
+            LumenGpuProfile pWarm{}; lumen_last_gpu_profile(&pWarm);
+            mp24Exec = pWarm.gpu_exec_ms;
+            mp24Rb = pWarm.readback_ms;
+            OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                         "[EXTREME-D4] 6000x4000 (24.0MP DSLR): cold=%{public}.1fms (fp16Pack=%{public}.1fms) | warm=%{public}.1fms (exec=%{public}.1f rb=%{public}.1f | %{public}.1f MPix/s)",
+                         mp24ColdMs, mp24Up, mp24WarmMs, mp24Exec, mp24Rb, 24.0 / (mp24WarmMs / 1000.0));
+            spk_ohos_free_decoded(&s);
+        }
+    }
+
+    // Cleanly reclaim 24MP GPU buffers after extreme stress test so app returns to tiny VRAM footprint!
+    lumen_vulkan_trim_buffers();
+
+    double liveSpeedup = (aMed > 0.1) ? (liveCpuMs / aMed) : 1.0;
+    double mpixPerSec = (mp24WarmMs > 0.1) ? (24.0 / (mp24WarmMs / 1000.0)) : 0.0;
     std::snprintf(
         out_report, out_cap,
-        "LumenOptics V3.6 4-Pass 全GPU基准 (%s · %s)\n"
-        "1280×800 实时: GPU %.1f ms (%.0f FPS) vs CPU %.1f ms (%.1fx)\n"
-        "3840×2400 9.2MP: GPU %.1f ms vs CPU %.1f ms (%.1fx)",
-        lumen_vulkan_gpu_name(), gpuUsed ? "Vulkan 1.3 Compute" : "CPU Fallback",
-        liveGpuMs, liveFps, liveCpuMs, liveSpeedup,
-        hiGpuMs, hiCpuMs, hiSpeedup
+        "V3.7 FP16+Poly 极限压测 (%s · %s)\n"
+        "300帧 1280×800: 中位%.1fms (%.0fFPS) P99:%.1fms 温漂%+.1f%%\n"
+        "耗时拆解: GPU执行%.1fms + 回读%.1fms · CPU对比 %.1fx\n"
+        "全36滤镜: %.1f~%.1fms · 满特效+片门+日期: %.1fms\n"
+        "高像素: 9.2MP %.1fms · 12.6MP(16b) %.1fms · 24MP %.1fms (%.0f MP/s)",
+        lumen_vulkan_gpu_name(), gpuUsed ? "Vulkan 1.3" : "CPU",
+        aMed, 1000.0 / std::max(0.1, aMed), aP99, thermalDriftPct,
+        avgExec, avgRb, liveSpeedup,
+        bMin, bMax, worstMs,
+        k4MedMs, mp12Rgba16Ms, mp24WarmMs, mpixPerSec
     );
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "%{public}s", out_report);
     return 0;

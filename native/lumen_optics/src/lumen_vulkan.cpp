@@ -7,6 +7,7 @@
 #include "lumen_blur_sep_spv.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
@@ -28,6 +29,7 @@ struct GpuBuf {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* mapped = nullptr;
     VkDeviceSize capacity = 0;
+    VkMemoryPropertyFlags memFlags = 0;
     bool isCoherent = true;
 };
 
@@ -92,6 +94,26 @@ public:
         return deviceName_.c_str();
     }
 
+    void getLastProfile(LumenGpuProfile* outProfile) {
+        if (!outProfile) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        *outProfile = lastProfile_;
+    }
+
+    void trimBuffers() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ready_ || device_ == VK_NULL_HANDLE) return;
+        vkDeviceWaitIdle_(device_);
+        destroyBuffer(srcBuf_);
+        destroyBuffer(halBuf_);
+        destroyBuffer(difBuf_);
+        destroyBuffer(tmpBuf_);
+        destroyBuffer(dstBuf_);
+        descBound_ = false;
+        lastSrcFp_ = 0;
+        lastSrcBytes_ = 0;
+    }
+
     bool dispatchFullGpu(
         const float* srcRgb,
         uint32_t width,
@@ -111,7 +133,7 @@ public:
         const uint32_t pixelCount = width * height;
         const VkDeviceSize srcBytes = static_cast<VkDeviceSize>(pixelCount) * 4u * sizeof(uint16_t); // 8B/px fp16x4!
         const VkDeviceSize glowBytes = std::max<VkDeviceSize>(
-            64u, static_cast<VkDeviceSize>(std::max(1u, gw)) * std::max(1u, gh) * 4u * sizeof(float) // 16B/px vec4!
+            64u, static_cast<VkDeviceSize>(std::max(1u, gw)) * std::max(1u, gh) * 4u * sizeof(uint16_t) // 8B/px fp16x4 DEVICE_LOCAL!
         );
         const VkDeviceSize dstReq = static_cast<VkDeviceSize>(dstBytes);
         const VkDeviceSize histBytes = 256u * sizeof(uint32_t);
@@ -155,6 +177,7 @@ public:
         }
 
         // Source fingerprint cache: skips redundant 12MB+ upload when dragging sliders on same photo!
+        const auto tUp0 = std::chrono::steady_clock::now();
         const size_t nFloats = static_cast<size_t>(width) * height * 3u;
         uint64_t fp = static_cast<uint64_t>(nFloats) ^ reinterpret_cast<uintptr_t>(srcRgb);
         if (nFloats >= 16u) {
@@ -165,7 +188,9 @@ public:
             std::memcpy(&s3, srcRgb + nFloats - 1u, 4);
             fp ^= (static_cast<uint64_t>(s0) << 32) ^ (static_cast<uint64_t>(s1) << 16) ^ (static_cast<uint64_t>(s2) << 8) ^ s3;
         }
+        bool cacheHit = true;
         if (fp != lastSrcFp_ || srcBytes != lastSrcBytes_ || needUpdateDesc) {
+            cacheHit = false;
             packF32RgbToFp16Rgba(srcRgb, pixelCount, srcBuf_.mapped);
             flushBufIfNeeded(srcBuf_);
             lastSrcFp_ = fp;
@@ -178,6 +203,7 @@ public:
             std::memset(histBuf_.mapped, 0, static_cast<size_t>(histBytes));
             flushBufIfNeeded(histBuf_);
         }
+        const auto tUp1 = std::chrono::steady_clock::now();
 
         vkResetCommandBuffer_(cmdBuf_, 0);
         VkCommandBufferBeginInfo biCmd{};
@@ -250,6 +276,7 @@ public:
 
         if (vkEndCommandBuffer_(cmdBuf_) != VK_SUCCESS) return false;
 
+        const auto tGpu0 = std::chrono::steady_clock::now();
         vkResetFences_(device_, 1, &fence_);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -260,6 +287,7 @@ public:
         if (vkWaitForFences_(device_, 1, &fence_, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
             return false;
         }
+        const auto tGpu1 = std::chrono::steady_clock::now();
 
         invalidateBufIfNeeded(dstBuf_);
         std::memcpy(dstOut, dstBuf_.mapped, static_cast<size_t>(dstReq));
@@ -280,6 +308,14 @@ public:
                 }
             }
         }
+        const auto tRb1 = std::chrono::steady_clock::now();
+        lastProfile_.upload_ms = std::chrono::duration<double, std::milli>(tUp1 - tUp0).count();
+        lastProfile_.gpu_exec_ms = std::chrono::duration<double, std::milli>(tGpu1 - tGpu0).count();
+        lastProfile_.readback_ms = std::chrono::duration<double, std::milli>(tRb1 - tGpu1).count();
+        lastProfile_.src_mem_flags = srcBuf_.memFlags;
+        lastProfile_.glow_mem_flags = halBuf_.memFlags;
+        lastProfile_.dst_mem_flags = dstBuf_.memFlags;
+        lastProfile_.cache_hit = cacheHit ? 1 : 0;
         return true;
     }
 
@@ -439,6 +475,7 @@ private:
             if (vkMapMemory_(device_, b.mem, 0, allocSize, 0, &b.mapped) != VK_SUCCESS) { destroyBuffer(b); return false; }
         }
         b.capacity = allocSize;
+        b.memFlags = memProps_.memoryTypes[memIdx].propertyFlags;
         b.isCoherent = isCoh;
         resized = true;
         return true;
@@ -712,6 +749,7 @@ private:
     VkFence fence_ = VK_NULL_HANDLE;
 
     GpuBuf srcBuf_{}, halBuf_{}, difBuf_{}, tmpBuf_{}, dstBuf_{}, uboBuf_{}, histBuf_{};
+    LumenGpuProfile lastProfile_{};
     bool descBound_ = false;
     uint64_t lastSrcFp_ = 0;
     VkDeviceSize lastSrcBytes_ = 0;
@@ -776,6 +814,14 @@ bool lumenVulkanIsReady() {
 
 const char* lumenVulkanDeviceName() {
     return VulkanComputeEngine::instance().deviceName();
+}
+
+void lumenVulkanGetLastProfile(LumenGpuProfile* outProfile) {
+    VulkanComputeEngine::instance().getLastProfile(outProfile);
+}
+
+void lumenVulkanTrimBuffers() {
+    VulkanComputeEngine::instance().trimBuffers();
 }
 
 bool lumenVulkanDispatchFullGpu(

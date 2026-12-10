@@ -1,31 +1,46 @@
-# SpektraLab Harmony V3.6 全链路性能优化与真机基准评测报告
+# SpektraLab Harmony V3.7 全链路极限性能优化与真机压测报告
 
 - **评测日期**：2026-12-10
 - **测试真机**：Huawei nova 14 Pro（`MIA-AL00`，序列号 `4CY9K25422006588`）
 - **硬件与系统平台**：HarmonyOS NEXT API 26 · **`Maleoon 920C` GPU** · Vulkan `1.3.309` · `maxStorageBufferRange = 1024 MiB` · 纯仓颉（Cangjie 1.2.0 / SDK 26.0.1，零 `.ets` UI）+ 零 NAPI C FFI
-- **评测对象**：自研洁净室引擎 `LumenOptics`（V3.0 → V3.5 → V3.6 → V3.6.1）对比旧上游 81-nm Vulkan 引擎（`SpektraLab`）与 6 核 ARM64 C++20 SIMD CPU 后端
+- **评测对象**：自研洁净室引擎 `LumenOptics`（V3.0 → V3.5 → V3.6 → V3.6.1 → **V3.7 FP16+Poly**）对比旧上游 81-nm Vulkan 引擎（`SpektraLab`）与 6 核 ARM64 C++20 SIMD CPU 后端
 
 ---
 
 ## 一、核心性能成绩单（真机实测）
 
-> 所有基准数据均来自华为 nova 14 Pro 真机内置「Lumen V3.6 GPU/CPU 对决」实测及 `hilog` 逐帧打点（测试预设为全特效重负载 `chromatic_halation`：开启 Fresnel 光晕 + Mie 柔光 + 密度加权银盐微粒 + Display P3 广色域输出 + 64-bin Luma/R/G/B 实时直方图）。
+> 所有基准数据均来自华为 nova 14 Pro 真机内置「5 维极限压测套件」实测及 `hilog` 微秒级逐阶段打点（测试预设为全特效重负载 `chromatic_halation`：开启 Fresnel 光晕 + Mie 柔光 + 密度加权银盐微粒 + Display P3 广色域输出 + 64-bin Luma/R/G/B 实时直方图）。
 
-| 阶段 / 渲染引擎架构 | 分辨率（Display P3） | 实测帧耗时 | 等效帧率 | 相对 6 核 CPU 加速 | 相对旧上游引擎加速 |
+| 阶段 / 渲染引擎架构 | 分辨率（Display P3） | 实测耗时（中位 / 峰值） | 等效帧率 / 吞吐 | 相对 6 核 CPU 加速 | 相对旧上游引擎加速 |
 |---|---|---:|---:|---:|---:|
 | 旧上游 `SpektraLab` 81-nm Vulkan | `1280×800` (1.02MP) | `1,200 – 1,628 ms` | `0.6–0.8 FPS` | `0.07×–0.10×` | `1.0×`（基线） |
 | `LumenOptics V3.0`（6 核 C++20 SIMD CPU） | `1280×800` (1.02MP) | `96.9 – 104.7 ms` | `9.6–10.3 FPS` | `1.0×` | `11.5× – 16.8×` |
-| `LumenOptics V3.5`（单 Pass GPU + CPU 辉光/直方图） | `1280×800` (1.02MP) | `18.0 ms`（含 CPU 直方图 `~21.5 ms`） | `55.5 FPS` | `6.4×` | `66.7× – 90.4×` |
-| `LumenOptics V3.6`（4-Pass 全 GPU + `shared` 直方图，首版） | `1280×800` (1.02MP) | `11.5 ms` | `87 FPS` | `9.5×` | `104× – 141×` |
-| **`LumenOptics V3.6.1`（`fp16x4` + `DEVICE_LOCAL vec4` + `HOST_CACHED`）** | **`1280×800` (1.02MP)** | **`8.7 ms`**（UI 热切 `10.7 ms`） | **`115 FPS`** | **`13.5×`** | **`138× – 187×`** |
-| `LumenOptics V3.6`（6 核 C++20 SIMD CPU） | `3840×2400` (9.2MP 4K+) | `1,007.8 ms` | `1.0 FPS` | `1.0×` | — |
-| `LumenOptics V3.6`（4-Pass 全 GPU，首版） | `3840×2400` (9.2MP 4K+) | `83.1 ms` | `12.0 FPS` | `11.8×` | — |
-| **`LumenOptics V3.6.1`（4-Pass 全 GPU + 访存极限优化）** | **`3840×2400` (9.2MP 4K+)** | **`46.4 ms`** | **`21.5 FPS`** | **`21.7×`** | — |
+| `LumenOptics V3.5`（单 Pass GPU + CPU 辉光/直方图） | `1280×800` (1.02MP) | `18.0 ms`（含直方图 `~21.5 ms`） | `55.5 FPS` | `6.4×` | `66.7× – 90.4×` |
+| `LumenOptics V3.6`（4-Pass 全 GPU 首版） | `1280×800` (1.02MP) | `11.5 ms` | `87 FPS` | `9.5×` | `104× – 141×` |
+| `LumenOptics V3.6.1`（`fp16x4` 源 + `HOST_CACHED`） | `1280×800` (300帧连拍) | `11.7 ms`（单帧 `8.7 ms`） | `86 FPS`（单帧 `115 FPS`） | `18.2×` | `103× – 187×` |
+| **`LumenOptics V3.7`（`mediump` FP16 双发 + 多项式 EOTF/OETF + 单哈希颗粒）** | **`1280×800` (300帧连拍)** | **`9.04 ms`（峰值 `4.55 ms`!!）** | **`110.6 FPS`（峰值 `220 FPS`!!）** | **`25.6×`** | **`133× – 358×`** |
+| **`LumenOptics V3.7` 满特效 + 135 齿孔片门 + 石英日期** | **`1280×800` (最坏情况)** | **`9.88 ms`** | **`101.2 FPS`** | — | **`121× – 165×`** |
+| **`LumenOptics V3.7` FHD+ 全特效** | **`1920×1200` (2.3MP)** | **`13.53 ms`** | **`73.9 FPS` · `170.3 MP/s`** | — | — |
+| **`LumenOptics V3.7` 4K+ 20 帧持续连拍** | **`3840×2400` (9.2MP)** | **`40.66 ms`（CPU `1063.7 ms`）** | **`24.6 FPS` · `226.7 MP/s`** | **`26.2×`** | — |
+| **`LumenOptics V3.7` 手机主摄全像素 8-bit / 16-bit 归档** | **`4096×3072` (12.6MP)** | **`44.31 ms` / `43.20 ms` (16b)** | **`284.0` / `291.3 MP/s`** | — | — |
+| **`LumenOptics V3.7` 全画幅单反 RAW 极限压测** | **`6000×4000` (24.0MP)** | **`78.4 ms`（冷传 `177.7 ms`）** | **`12.8 FPS` · `306.0 MP/s`** | — | — |
+
+### V3.6.1 → V3.7 极限五维压测直面对比（同一台 nova 14 Pro，同套 5 套件）
+
+| 压测维度 | V3.6.1（FP32 ALU + `vec4` 辉光） | **V3.7（`mediump` FP16 + 多项式 + `fp16x4` 辉光）** | 实测提升 |
+|---|---:|---:|---:|
+| **Suite A · 300 帧 `1280×800` 持续中位耗时** | `11.7 ms`（`86 FPS`） | **`9.04 ms`（`110.6 FPS`，峰值 `4.55 ms` / `220 FPS`）** | **`-22.7%`（+29% 帧率）** |
+| **Suite A · 300 帧 P99 尾延迟 / 温漂** | P99 `19.9 ms` · 温漂 `+31.6%` | **P99 `16.83 ms` · 温漂 `+17.0%`** | **温漂几乎腰斩（`-46%`）** |
+| **Suite A · 阶段拆解（GPU执行 / 回读）** | `9.4 ms` / `1.6 ms` | **`7.13 ms` / `1.51 ms`**（`upload 0.007 ms`） | **GPU 纯计算 `-24.1%`** |
+| **Suite B · 全 36 款滤镜全量遍历范围** | `10.6 – 21.0 ms` | **`8.17 – 11.99 ms`（中位 `9.48 ms`）** | **最慢长尾 `-42.9%`，全员 `<12ms`** |
+| **Suite C · 最坏情况（3.0×光晕+1.5×柔光+2.0×颗粒+片门+日期）** | `12.2 ms`（`82 FPS`） | **`9.88 ms`（`101.2 FPS`）** | **`-19.0%`（满特效破百帧）** |
+| **Suite D2 · `3840×2400` 9.2MP 20 帧连拍中位** | `52.8 ms`（`18.9 FPS`） | **`40.66 ms`（`24.6 FPS` · `226.7 MP/s`）** | **`-23.0%`（相对 CPU `26.2×`）** |
+| **Suite D3b · `4096×3072` 12.6MP 16-bit RGBA16** | `60.5 ms`（`208 MP/s`） | **`43.20 ms`（`291.3 MP/s`）** | **`-28.6%`（+40% 吞吐）** |
+| **Suite D4 · `6000×4000` 24.0MP 全画幅 DSLR** | `112.6 ms`（`213 MP/s`） | **`78.4 ms`（`306.0 MP/s`!!）** | **`-30.4%`（+44% 吞吐）** |
 
 **核心结论**：
-- **`1280×800` 实时暗房交互**：耗时从旧引擎 `1,200–1,628 ms` 压缩至 **`8.7 ms`（115 FPS）**，相较 V3.5 初代 GPU（`18.0 ms + ~3.5 ms` CPU 直方图）再提速 **`2.47×`**，稳定跑进手机 120Hz 刷新帧预算！
-- **`3840×2400` 9.2MP 超高清直出**：V3.6.1 将单帧 GPU 渲染从首版 `83.1 ms` 几乎腰斩至 **`46.4 ms`（21.5 FPS）**，相对 6 核 CPU（`1,007.8 ms`）实现 **`21.7×`** 暴力加速，高像素全分辨率导出与 4K 实时胶片管线均已具备硬实力。
-- **二进制体积极致精简**：`liblumen_optics.so`（arm64-v8a stripped）仅 **`156.7 KB`**，相比上游 `libspektralab_engine.so`（`2,430.9 KB`）缩小 **`15.5×`**；冷启动首帧初始化（Vulkan 实例/设备 + 3 套 Compute Pipeline 编译 + 首帧渲染）仅 **`153.1 ms`**（较 V3.6 首版 `213.3 ms` 再降 `28%`）。
+- **Maleoon 920C 显存架构实证**：通过微秒级剖析器实测，华为 `Maleoon 920C` 分别暴露 `0x7`（`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`，未缓存 WC）与 **`0xb`（`DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED`，非一致但 CPU 缓存加速）**。我们为 `dstBuf`/`histBuf` 精准命中 `0xb` 并显式调用 `vkInvalidateMappedMemoryRanges`，使 `4MB` 回读仅 **`1.51 ms`**、`96MB`（24MP）回读仅 **`15.9 ms`**（持续 `6.0 GB/s`）！
+- **24MP 突破 `306 MPix/s`、300 帧温漂减半**：V3.7 引入 `mediump` FP16 双发 ALU、零超越函数多项式 EOTF/OETF（单像素超越指令从 24 条砍半）、单哈希 RGB 颗粒（颗粒算力减 `6×`）与对称双抽头 `fp16x4` 辉光模糊后，全 36 款滤镜无一例外跑进 `12 ms`，300 帧满载温漂从 `+31.6%` 骤降至 **`+17.0%`**，冷启动首帧初始化压缩至 **`130.3 ms`**。
 
 ---
 
@@ -73,14 +88,18 @@ flowchart TD
 
 ---
 
-## 三、端到端实测日志摘要（nova 14 Pro `hilog`）
+## 三、端到端实测日志摘要（nova 14 Pro `hilog` — V3.7 FP16+Poly）
 
 ```text
-15:35:16.672 LumenOptics V3.6 rendered celadon_mist   1280x800 in 153.09 ms (冷启动含3管线初始化, backend=VulkanGPU-4Pass, hist=GPU-SharedMem, out=Display P3)
-15:35:16.795 LumenOptics V3.6 rendered amber_portrait 1280x800 in  10.66 ms (UI热切端到端实测, backend=VulkanGPU-4Pass, hist=GPU-SharedMem, out=Display P3)
-15:35:25.784 LumenOptics V3.6 4-Pass 全GPU基准 (Maleoon 920C · Vulkan 1.3 Compute)
-15:35:25.784 1280×800 实时:   GPU  8.7 ms (115 FPS) vs CPU  117.4 ms (13.5x)
-15:35:25.784 3840×2400 9.2MP: GPU 46.4 ms (21.5 FPS) vs CPU 1007.8 ms (21.7x)
+21:06:36.612 [EXTREME-A] 1280x800 300f Burst: min=4.55 med=9.04 p95=10.46 p99=16.83 max=24.28 ms (110.6 FPS med) | first50=7.84 last50=9.17 drift=+17.0%
+21:06:36.612 [EXTREME-STAGE] 1280x800 Avg Breakdown: upload=0.007ms (hit=1) | gpuExec=7.13ms | readback=1.51ms | memFlags src=0x7 glow=0x7 dst=0xb
+21:06:36.949 [EXTREME-B] All-36-Presets Sweep (1280x800): min=8.17 med=9.48 max=11.99 ms (slowest=amber_portrait)
+21:06:36.959 [EXTREME-C] Worst-Case Full-Stack (1280x800 MaxGlow+Gate+Date+Hist): 9.88 ms (101.2 FPS)
+21:06:37.738 [EXTREME-D1] 1920x1200 (2.3MP): 13.53 ms (73.9 FPS | exec=10.27 rb=3.12 | 170.3 MPix/s)
+21:06:41.587 [EXTREME-D2] 3840x2400 (9.2MP 20f): med=40.66 max=42.35 ms (24.6 FPS | exec=26.38 rb=12.52 | 226.7 MPix/s) vs CPU=1063.7ms (26.2x)
+21:06:44.712 [EXTREME-D3a] 4096x3072 (12.6MP RGBA8): 44.31 ms (exec=35.34 rb=8.89 | 284.0 MPix/s)
+21:06:46.417 [EXTREME-D3b] 4096x3072 (12.6MP 16-bit RGBA16): 43.20 ms (exec=31.10 rb=11.98 | 291.3 MPix/s)
+21:06:52.154 [EXTREME-D4] 6000x4000 (24.0MP DSLR): cold=177.7ms (fp16Pack=51.6ms) | warm=78.4ms (exec=62.4 rb=15.9 | 306.0 MPix/s)
 ```
 
 ---
