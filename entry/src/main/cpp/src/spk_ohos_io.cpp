@@ -723,10 +723,18 @@ int32_t decode_image_source_to_f32(
         row_stride = w * 4u;
     }
 
-    size_t rgba_bytes = static_cast<size_t>(row_stride) * static_cast<size_t>(h);
-    std::vector<uint8_t> rgba(rgba_bytes);
-    size_t read_size = rgba_bytes;
+    // OH_PixelmapNative_ReadPixels outputs tightly packed (w * 4) rows even when DMA GetRowStride is 256B-aligned
+    // (e.g. 672px wide -> packed 2688B vs DMA stride 2816B). Always request packed_bytes first and derive actual_stride!
+    const size_t packed_stride = static_cast<size_t>(w) * 4u;
+    const size_t packed_bytes = packed_stride * static_cast<size_t>(h);
+    const size_t padded_bytes = static_cast<size_t>(row_stride) * static_cast<size_t>(h);
+    std::vector<uint8_t> rgba(std::max(packed_bytes, padded_bytes), 0);
+    size_t read_size = packed_bytes;
     rc = OH_PixelmapNative_ReadPixels(pixelmap, rgba.data(), &read_size);
+    if (rc != IMAGE_SUCCESS && padded_bytes > packed_bytes) {
+        read_size = padded_bytes;
+        rc = OH_PixelmapNative_ReadPixels(pixelmap, rgba.data(), &read_size);
+    }
     OH_PixelmapNative_Release(pixelmap);
     if (rc != IMAGE_SUCCESS) {
         char msg[128];
@@ -734,6 +742,10 @@ int32_t decode_image_source_to_f32(
         write_err(err_buf, err_cap, msg);
         return -7;
     }
+
+    const size_t actual_stride = (padded_bytes > packed_bytes && read_size == padded_bytes)
+        ? static_cast<size_t>(row_stride)
+        : packed_stride;
 
     size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
     float* rgb = static_cast<float*>(std::malloc(pixel_count * 3u * sizeof(float)));
@@ -744,7 +756,7 @@ int32_t decode_image_source_to_f32(
 
     constexpr float kInv255 = 1.0f / 255.0f;
     for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* src_row = rgba.data() + static_cast<size_t>(y) * row_stride;
+        const uint8_t* src_row = rgba.data() + static_cast<size_t>(y) * actual_stride;
         float* dst_row = rgb + static_cast<size_t>(y) * w * 3u;
         for (uint32_t x = 0; x < w; ++x) {
             dst_row[3u * x + 0u] = static_cast<float>(src_row[4u * x + 0u]) * kInv255;
