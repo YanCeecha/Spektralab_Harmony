@@ -46,6 +46,9 @@ layout(std140, binding = 4) uniform LumenUbo {
     vec4 anaColor;       // xyz = anamorphicColor, w = unused
     vec4 halColor;       // xyz = halationColor, w = unused
     vec4 rawGain;        // xyz = expGain * wratten, w = unused
+    vec4 localCtrl0;     // x=skyEv, y=skyHorizon, z=subjectEv, w=brushCount
+    vec4 localCtrl1;     // x=subjectCx, y=subjectCy, z=localActive, w=0
+    vec4 localBrushes[64];
 } u;
 
 // Binding 5: 256-uint GPU Histogram Buffer [0..63]=Luma, [64..127]=R, [128..191]=G, [192..255]=B
@@ -60,6 +63,37 @@ shared highp uint sHist[256];
 vec3 srgbToLinearFast(vec3 c) {
     vec3 x = max(c, vec3(0.0));
     return x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+// V3.8 GPU-Resident Pre-Emulsion Physical Dodge & Burn (zero CPU modBuf, 100% source cache hit!)
+float evalLocalExpGain(vec2 uv) {
+    if (u.localCtrl1.z < 0.5) return 1.0;
+    float ev = 0.0;
+    float skyEv = u.localCtrl0.x;
+    if (abs(skyEv) > 0.005) {
+        float t = clamp((u.localCtrl0.y + 0.18 - uv.y) * (1.0 / 0.36), 0.0, 1.0);
+        ev += skyEv * (t * t * (3.0 - 2.0 * t));
+    }
+    float subjEv = u.localCtrl0.z;
+    if (abs(subjEv) > 0.005) {
+        vec2 d = (uv - u.localCtrl1.xy) * vec2(1.0 / 0.36, 1.0 / 0.42);
+        float r2 = dot(d, d);
+        if (r2 < 1.0) {
+            float m = 1.0 - r2;
+            ev += subjEv * (m * m);
+        }
+    }
+    highp int nB = int(u.localCtrl0.w + 0.5);
+    for (highp int i = 0; i < nB; ++i) {
+        vec4 b = u.localBrushes[i];
+        vec2 d = uv - b.xy;
+        float dist2 = dot(d, d) * b.z;
+        if (dist2 < 1.0) {
+            float m = 1.0 - dist2;
+            ev += b.w * (m * m);
+        }
+    }
+    return exp2(clamp(ev, -3.5, 3.5));
 }
 
 vec3 linearToSrgbFast(vec3 c) {
@@ -183,6 +217,10 @@ void main() {
         vec2 ba = unpackHalf2x16(packed.y);
         vec3 raw = vec3(rg.x, rg.y, ba.x);
         vec3 lin = (u.flags.x != 0u) ? max(raw, vec3(0.0)) : srgbToLinearFast(raw);
+        if (u.localCtrl1.z > 0.5) {
+            vec2 uv = vec2(float(x) / max(1.0, float(W - 1u)), float(y) / max(1.0, float(H - 1u)));
+            lin *= evalLocalExpGain(uv);
+        }
 
         vec3 ap = vec3(
             dot(u.inToAp1Row0.xyz, lin),

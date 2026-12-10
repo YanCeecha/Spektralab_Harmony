@@ -413,6 +413,32 @@ static int32_t renderInternal(
         ubo.rawGain[2] = expGain * wTb;
         ubo.rawGain[3] = 0.0f;
 
+        // V3.8 GPU-Resident Pre-Emulsion Physical Dodge & Burn (0 CPU modBuf, 100% cache hit!)
+        const uint32_t gpuBrushCount = (p->local_brush_data && p->local_brush_count > 0u)
+            ? std::min<uint32_t>(p->local_brush_count, 64u)
+            : 0u;
+        const bool hasLocalExp = (std::fabs(p->local_sky_ev) > 0.005f) ||
+                                 (std::fabs(p->local_subject_ev) > 0.005f) ||
+                                 (gpuBrushCount > 0u);
+        ubo.localCtrl0[0] = clampf(p->local_sky_ev, -3.5f, 3.5f);
+        ubo.localCtrl0[1] = (p->local_sky_horizon > 0.01f) ? clampf(p->local_sky_horizon, 0.05f, 0.95f) : 0.48f;
+        ubo.localCtrl0[2] = clampf(p->local_subject_ev, -3.5f, 3.5f);
+        ubo.localCtrl0[3] = static_cast<float>(gpuBrushCount);
+        ubo.localCtrl1[0] = (p->local_subject_cx > 0.001f) ? clampf(p->local_subject_cx, 0.0f, 1.0f) : 0.5f;
+        ubo.localCtrl1[1] = (p->local_subject_cy > 0.001f) ? clampf(p->local_subject_cy, 0.0f, 1.0f) : 0.5f;
+        ubo.localCtrl1[2] = hasLocalExp ? 1.0f : 0.0f;
+        ubo.localCtrl1[3] = 0.0f;
+        for (uint32_t bi = 0; bi < gpuBrushCount; ++bi) {
+            const float nx = p->local_brush_data[bi * 4u + 0u];
+            const float ny = p->local_brush_data[bi * 4u + 1u];
+            const float rad = std::max(0.01f, p->local_brush_data[bi * 4u + 2u]);
+            const float ev = clampf(p->local_brush_data[bi * 4u + 3u], -3.0f, 3.0f);
+            ubo.localBrushes[bi][0] = nx;
+            ubo.localBrushes[bi][1] = ny;
+            ubo.localBrushes[bi][2] = 1.0f / (rad * rad);
+            ubo.localBrushes[bi][3] = ev;
+        }
+
         const uint32_t dstBytes = width * height * (OUTPUT_16BIT ? 8u : 4u);
         usedGpu = lumenVulkanDispatchFullGpu(
             srcRgb, width, height, gw, gh, radii, ubo, dstOut, dstBytes,
@@ -653,7 +679,7 @@ static int32_t renderInternal(
 extern "C" {
 
 const char* lumen_version(void) {
-    return "LumenOptics 3.7.0-cleanroom (FP16 4-Pass Vulkan 1.3 Compute + SharedMem Hist)";
+    return "LumenOptics 3.8.0-cleanroom (FP16 4-Pass GPU + In-Shader Dodge&Burn + 4T NEON)";
 }
 
 uint32_t lumen_preset_count(void) {

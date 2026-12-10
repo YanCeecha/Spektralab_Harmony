@@ -52,6 +52,14 @@ typedef struct {
     int32_t date_imprint_active;  /* 1 = burn 90s glowing amber-red quartz LCD date stamp */
     const char* date_imprint_text;/* e.g. "'26 12 10" */
     int32_t force_cpu;            /* 0 = auto Vulkan Compute GPU, 1 = force CPU SIMD (benchmark) */
+    /* V3.8 GPU-Resident Pre-Emulsion Physical Dodge & Burn (zero CPU modBuf, 100% cache hit!) */
+    float local_sky_ev;           /* -3.0 .. +3.0 */
+    float local_sky_horizon;      /* 0.1 .. 0.9 */
+    float local_subject_ev;       /* -3.0 .. +3.0 */
+    float local_subject_cx;       /* 0.0 .. 1.0 (default 0.5) */
+    float local_subject_cy;       /* 0.0 .. 1.0 (default 0.5) */
+    const float* local_brush_data;/* 4 floats/stamp [nx, ny, radius, ev_delta] */
+    uint32_t local_brush_count;   /* up to 64 stamps executed 100% on GPU */
 } LumenRenderParams;
 
 typedef struct {

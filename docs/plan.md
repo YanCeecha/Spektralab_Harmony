@@ -89,10 +89,10 @@
   - 新增 100% 洁净室 GLSL 450 → SPIR-V **Vulkan 1.3 Compute 后端**（[lumen_film.comp](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/shaders/lumen_film.comp) + [lumen_vulkan.cpp](file:///D:/projects/Spektralab_Harmony/native/lumen_optics/src/lumen_vulkan.cpp)，运行时直连 `libvulkan.so`，零 `volk` 依赖），nova 14 Pro `Maleoon 920C` 实测 `1280×800` 渲染仅需 **`18.0 ms`（55.5 FPS，对比 6 核 CPU SIMD 提速 6.4×、对比旧上游引擎提速 67×–90×）**！
 - [x] **V3.5（自研引擎默认旗舰化与全链路功能闭环 — 已完成真机验收，暂存本地不推 GitHub）**：
   - `LumenOptics V3.5` 已成为默认主引擎（`LUMEN GPU ⚡` 实时状态徽标 + Tab 5 一键 GPU/CPU 性能对决），完整内置洁净室 135/120/XPAN/拍立得齿孔片门与 90 年代红橙石英日期后背（同开实测 `19.9 ms`），并保留旧 81-nm 引擎 A/B 切换待最终商业发布时一键物理剥离 `third_party/SpektraLab`。
-- [x] **V3.6 / V3.7（3.x 极限性能压测与 FP16 双发算力突破 — 已真机实测通过，暂存本地不推 GitHub）**：
-  - V3.6 全链路迁入单 `VkCommandBuffer` 4-Pass 全 GPU 驻留 + `shared uint sHist[256]` 共享内存直方图 + `fp16x4`/`HOST_CACHED` 显存优化 + `≤1280px` 实时代理与零分配乒乓双缓冲；
-  - V3.7 引入全管线 `mediump` FP16 双发 ALU、零超越函数多项式 EOTF/OETF（保留 16-bit TIFF 精确 IEC）、单哈希 RGB 银盐颗粒与对称双抽头 `fp16x4` 辉光模糊，并内置 5 维极限压测与微秒级阶段剖析器；
-  - Huawei nova 14 Pro（`Maleoon 920C`）实测：**300 帧 `1280×800` 中位 `9.04 ms`（`110.6 FPS`，峰值 `4.55 ms` / `220 FPS`，温漂从 `+31.6%` 降至 `+17.0%`）**、**全 36 滤镜 `8.17–11.99 ms`**、**满特效+片门+日期 `9.88 ms`（`101.2 FPS`）**、**`9.2MP` `40.66 ms`（`26.2×` CPU）**、**`12.6MP 16-bit` `43.20 ms`**、**`24.0MP DSLR` `78.4 ms`（`306.0 MPix/s`）**（详见 [lumen_performance_report.md](lumen_performance_report.md)）。
+- [x] **V3.6 – V3.8（3.x 极限性能压测、全 GPU 局部加减光与 30FPS 旁轴相机收口 — 已全部真机验收）**：
+  - V3.6/V3.7：单 `VkCommandBuffer` 4-Pass 全 GPU 驻留 + `shared uint sHist[256]` 共享内存直方图 + `mediump` FP16 双发 ALU + 零超越函数多项式 EOTF/OETF + `fp16x4`/`HOST_CACHED` 显存优化 + `≤1280px` 实时代理与零分配乒乓双缓冲；
+  - V3.8：乳剂前物理 Dodge & Burn（Sky GND + 主体聚光 + 64 笔暗房遮光笔）**100% 全 GPU 化**（实测 **`9.48 ms` / `105.5 FPS`**，零 CPU 遍历、100% 缓存命中）、4 线程 ARM64 NEON `fp16x4` 并行源打包（`24MP` 冷打包 `51.6 ms → 20.7 ms`），叠加 27.3 FPS 行主序 LUT 旁轴取景、`35mm`/`50mm`/`XPAN 65:24` 实拍物理裁切、XMAGE 前台自动导入与非 64px 对齐行距解码修复；
+  - Huawei nova 14 Pro（`Maleoon 920C`）V3.8 实测：**300 帧 `1280×800` 中位 `9.43 ms`（峰值 `4.34 ms` / `230 FPS`，P99 `11.79 ms`，温漂 `-2.3%`）**、**全 36 滤镜 `8.38–10.72 ms`**、**`9.2MP` `37.43 ms`（`28.3×` CPU）**、**`12.6MP 16-bit` `41.79 ms`（`301 MP/s`）**、**`24.0MP DSLR` `76.7 ms`（`312.8 MP/s`）**（详见 [lumen_performance_report.md](lumen_performance_report.md)）。
 
 ---
 

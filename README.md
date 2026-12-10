@@ -1,26 +1,23 @@
-# SpektraLab Harmony 2.0 (仓颉版)
+# SpektraLab Harmony 3.8 (纯仓颉版 · Clean-Room LumenOptics)
 
-HarmonyOS NEXT 原生胶片与暗房印相模拟应用，使用 **仓颉（Cangjie 1.2.0）** 实现 **100% 纯仓颉原生 UI、并发暗房调度与鸿蒙分布式能力**，并通过零开销 **C FFI（`foreign func` / `@C`）** 直接链接上游 [`JamesQiu2005/SpektraLab`](https://github.com/JamesQiu2005/SpektraLab) C++20/Vulkan 物理光谱引擎（81 波长 380–780 nm）。
+HarmonyOS NEXT 原生胶片与物理暗房模拟应用，使用 **仓颉（Cangjie 1.2.0 / API 26）** 实现 **100% 纯仓颉原生 UI（零 `.ets` 文件）、并发暗房调度与鸿蒙全场景能力**，搭载 100% 自主洁净室研发的 **`LumenOptics V3.8` 4-Pass Vulkan 1.3 Compute 物理光学引擎**（arm64-v8a stripped 仅 **`156.7 KB`**，36 款自研与公开感光数据拟合滤镜），并保留经典 81 波长 [`JamesQiu2005/SpektraLab`](https://github.com/JamesQiu2005/SpektraLab) 引擎一键 A/B 双引擎对比。
 
-> **真机实测基线（Huawei nova 14 Pro · `Maleoon 920C` · Vulkan 1.3.309 · HarmonyOS NEXT API 26）**
-> - 交互预览延迟（12.6MP 实拍照片）：**402–624 ms**（相比初版 6432 ms 提速 **10×**）
-> - 全分辨率相册导出实测：**3072 × 4096（4.74 MB）**，写入 Display P3 / sRGB ICC 并直接置顶华为图库
-> - 16-bit 相机 RAW/DNG 解码：交叉编译 **LibRaw 0.22.2**，支持 ProPhoto RGB 线性 16-bit 解码、Bradford 色域分屏对比与全量 EXIF/日期后背自动读取
-> - 引擎自检（81 波长 Vulkan Smoke Test）：`{"ok":true, "gpu":"Maleoon 920C", "vulkan":"1.3.309", "maxStorageMB":1024, "elapsedMs":158.94, "outputColorSpace":"Display P3", "rawDecoder":"LibRaw 0.22.2 (16-bit Linear ProPhoto)"}`
-> - 全阶段联调验收（M1–M5）：16-bit 无损 TIFF 归档（`6,144,316` 字节 `1280×800`）、2 帧整卷批量入库、旁轴相机 `960×1280` 实拍直出、130 份胶片动态检索与星标收藏全部通过，详见 [docs/v2_integration_report.md](docs/v2_integration_report.md)
+> **Huawei nova 14 Pro（`Maleoon 920C` · Vulkan 1.3.309 · HarmonyOS NEXT API 26）V3.8 真机极限实测**
+> - **`1280×800` 实时暗房（300 帧持续连拍）**：中位 **`9.43 ms`（`106 FPS`）** · 峰值 **`4.34 ms`（`230 FPS`）** · P99 `11.79 ms` · 300 帧温漂 **`-2.3%`**（零热降频）· 全 36 滤镜 **`8.38–10.72 ms`**（对比旧引擎 `1,200–1,628 ms` **提速 `130×–230×`**）
+> - **着色器内全 GPU 局部加减光（Sky GND + 主体聚光 + 16 笔暗房遮光笔）**：**`9.48 ms`（`105.5 FPS`）**，零 CPU 遍历、100% 源指纹缓存命中
+> - **超高清分辨率吞吐实测**：`1920×1200` (2.3MP) **`13.71 ms`（73 FPS）** · `3840×2400` (9.2MP 4K+) **`37.43 ms`（26.7 FPS，相对 CPU `28.3×`）** · `4096×3072` (12.6MP 16-bit 归档) **`41.79 ms`（`301 MP/s`）** · `6000×4000` (24.0MP 全画幅 DSLR) **`76.7 ms`（`312.8 MP/s`**，4 线程 NEON `fp16x4` 冷打包仅 `20.7 ms`）
+> - **旁轴双轨物理胶片相机**：行主序定点 LUT + `ReadLatestImage` 零积压 **`27.3 FPS`** 跟手取景，支持 **`35mm` (`960×1280`) / `50mm` (`672×896`) / `XPAN 65:24` (`960×354`)** 实拍物理裁切与免权限 **XMAGE 4096×3072 Display P3** 自动回传暗房
+> - 完整技术与基准报告：[自研光影报告](docs/lumen_optics_report.md) · [V3.8 性能报告](docs/lumen_performance_report.md) · [V2.0 联调报告](docs/v2_integration_report.md) · [长期路线图](docs/plan.md)
 
 ---
 
-## 核心特性（V2.0）
+## 核心特性（V3.8 旗舰版）
 
-### 1. 纯正上游物理光谱引擎与移动端加速
-- **完整 81 波长物理管线**：交叉编译 `third_party/SpektraLab/engine` 全量 C++20 光谱数学核心、暗房管线与 **65 个 Vulkan 1.0 Compute Shader**，内置 130 份实测胶片/相纸配置文件（覆盖彩负 C-41、电影卷 ECN-2、反转片 E-6、经典黑白胶片及 Ilford / Kodak 放大机相纸）。
-- **移动端 10× 交互提速**：
-  - 后台 `spk_warm_up("kodak_portra_400", "kodak_portra_endura")` 预热管线与着色器；
-  - 移动端交互态启用上游原生 `preview_long_edge = 1120` 加速实时渲染，点击「导出」自动走全分辨率 `full` 档并主动调用 `spk_trim_pool(0)` 回收 GPU 显存；
-  - 接入无锁跨线程 `spk_cancel(session, NULL)`，新交互在 Vulkan 节点边界立即打断过期任务；
-  - 切换相纸优先走 `spk_preview_stock_lut`（`LUT ⚡`），印相调参复用已显影负片走 `spk_reprint`；
-  - 完整兼容 **E-6 反转片直扫保护**（自动禁用扫描仪黑白场校正）、**Overscan 齿孔片基边界保护**（自动禁用 `striped` 分条带并按原图坐标系自动匹配 135/120 片门比例）。
+### 1. 100% 洁净室自研 `LumenOptics V3.8` Vulkan 1.3 物理光学引擎
+- **单 `VkCommandBuffer` 4-Pass 全 GPU 驻留**：`lumen_glow_extract.comp`（Fresnel 片基红橙光晕 / Mie 柔光 / 变形宽银幕眩光提取）→ `lumen_blur_sep.comp`（对称双抽头 `fp16x4` 可分离模糊）→ `lumen_film.comp`（`mediump` FP16 双发 ALU、ACEScg AP1 工作空间、5 参数 Logistic H&D 感光曲线、单哈希密度加权银盐微粒、色相守恒软色域压缩与工作组共享内存 `shared uint sHist[256]` 实时直方图）。
+- **全 GPU 乳剂前物理局部加减光（Dodge & Burn）**：Sky GND 渐变、主体中心聚光与最多 64 笔暗房遮光笔全部迁入 GPU 着色器（Pass 1 光晕提取与 Pass 4 乳剂同步生效），涂抹加减光仍跑 **`105.5 FPS`** 且自动激发真实物理光晕。
+- **36 款自研与公开感光数据拟合滤镜**：由 [tools/optics_fitter/fit_lumen_catalog.py](tools/optics_fitter/fit_lumen_catalog.py) 离线最小二乘拟合生成（最大 RMSE **`0.00722`**），覆盖 6 大类（自研原创 10 / 经典彩负 8 / 电影宽银幕 5 / 风光反转 4 / 银盐黑白 5 / 实验与拍立得 4），内置洁净室 135/120/XPAN/拍立得齿孔片门与 90 年代石英日期后背。
+- **双引擎无缝 A/B 切换与零卡顿大底代理**：支持一键切换自研 `LumenOptics V3.8` 与经典 81 波长上游 `SpektraLab`（121 款实测胶片 + 9 款相纸）；12MP/48MP 图库照片与 16-bit LibRaw DNG 自动构建 `≤1280px` 抗锯齿实时代理与乒乓双缓冲（导出保持全原图分辨率）。
 
 ### 2. 深度融入鸿蒙生态与原生创新（100% 纯仓颉）
 - **沉浸式广色域窗口与端到端 Display P3 色彩管理**：`setWindowLayoutFullScreen(true)` 全屏沉浸暗房 + 精确 `AvoidArea` 避让 + 端到端 Display P3 广色域链路（输入 ICC 自动识别 → 81 波长引擎 → `PixelMap.setColorSpace` → 导出 ICC 写入），支持顶栏实时 `P3 ↔ sRGB` 切换。
@@ -67,13 +64,18 @@ Spektralab_Harmony/
 │   └── cpp/
 │       ├── CMakeLists.txt                # OHOS arm64-v8a 双动态库构建
 │       └── src/spk_ohos_io.cpp           # NDK ImageKit/LibRaw 16-bit RAW、Display P3 ICC、零拷贝相机接收器、130 配置扫描、16-bit TIFF 写入
-├── third_party/SpektraLab/               # 上游 C++20/Vulkan 引擎 Git Submodule（只读不改）
+├── native/lumen_optics/                  # V3.x 100% 洁净室自研物理光学引擎（156.7KB stripped, 4-Pass Vulkan 1.3 + 36 滤镜）
+├── tools/optics_fitter/                  # 公开感光数据最小二乘 H&D 拟合工具链
+├── third_party/SpektraLab/               # 上游 C++20/Vulkan 引擎 Git Submodule（只读不改，供 A/B 对比）
 ├── scripts/
 │   ├── setup_libraw.ps1                  # 官方 LibRaw 0.22.2 SHA-256 校验拉取脚本（至 gitignored tools/deps/）
 │   ├── compile_shaders.ps1               # 65 个 .comp -> Vulkan 1.0 .spv 与资源同步脚本
 │   └── build_hap.ps1                     # DevEco + Cangjie SDK 一键签名构建脚本
 └── docs/
     ├── plan.md                           # V2.x–V4.x 长期演进总纲（全场景补齐、UI 美学重塑与自研光学引擎）
+    ├── lumen_optics_report.md            # LumenOptics V3.x 洁净室自研物理光影引擎技术报告
+    ├── lumen_performance_report.md       # V3.8 全链路极限性能优化与 nova 14 Pro 真机基准评测报告
+    ├── v3_lumen_report.md                # V3.x 阶段实测验收汇总
     ├── v2_plan_list.md                   # V2.0 完整功能路线图与真机验收进度
     ├── v2_integration_report.md          # V2.0 M1–M5 全阶段真机联调验收报告
     └── implementation_plan.md            # V1 MVP 架构调研与实施方案归档

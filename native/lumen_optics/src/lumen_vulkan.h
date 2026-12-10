@@ -36,6 +36,9 @@ struct alignas(16) LumenGpuUbo {
     float anaColor[4];        // xyz = anamorphicColor, w = 0
     float halColor[4];        // xyz = halationColor, w = 0
     float rawGain[4];         // xyz = expGain * wratten (pre-WB for glow extract), w = 0
+    float localCtrl0[4];      // x = skyEv, y = skyHorizon, z = subjectEv, w = brushCount
+    float localCtrl1[4];      // x = subjectCx, y = subjectCy, z = localActive (0/1), w = 0
+    float localBrushes[64][4];// [nx, ny, invRadSq, evDelta]
 };
 
 struct LumenBlurRadii {

@@ -2525,7 +2525,7 @@ class EntryView {
                             .onClick({ _ => this.setOutputColorSpace(!this.outputDisplayP3) })
                     }
                     .alignItems(VerticalAlign.Center)
-                    Text("HarmonyOS 3.5 · 纯仓颉 ⓘ")
+                    Text("HarmonyOS 3.8 · 纯仓颉 ⓘ")
                         .fontSize(9)
                         .fontColor(Color(DarkroomTheme.TEXT_MUTED))
                         .onClick({ _ => this.openAboutModal() })
@@ -5124,7 +5124,7 @@ class EntryView {
                 }
 
                 Row {
-                    Button(if (this.isRunningLumenBench) { "压测中..." } else { "Lumen V3.6 GPU/CPU 对决" })
+                    Button(if (this.isRunningLumenBench) { "压测中..." } else { "Lumen V3.8 极限压测" })
                         .fontSize(10)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Color(DarkroomTheme.BG_ROOT))

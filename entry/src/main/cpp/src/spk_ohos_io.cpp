@@ -3661,12 +3661,39 @@ int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
                  "[EXTREME-C] Worst-Case Full-Stack (1280x800 MaxGlow+Gate+Date+Hist): %{public}.2f ms (%{public}.1f FPS)",
                  worstMs, 1000.0 / std::max(0.1, worstMs));
 
-    // Reset standard flags & measure 6-core CPU baseline on 1280x800
+    // =========================================================================
+    // SUITE C2: V3.8 In-Shader GPU Dodge & Burn (Sky GND + Subject + 16 Brush Stamps)
+    // =========================================================================
+    float testBrushes[64] = {0};
+    for (int bi = 0; bi < 16; ++bi) {
+        testBrushes[bi * 4 + 0] = 0.20f + 0.04f * static_cast<float>(bi);
+        testBrushes[bi * 4 + 1] = 0.35f + 0.02f * static_cast<float>(bi % 5);
+        testBrushes[bi * 4 + 2] = 0.10f;
+        testBrushes[bi * 4 + 3] = (bi % 2 == 0) ? 0.65f : -0.55f;
+    }
+    lp.overscan_active = 0;
+    lp.date_imprint_active = 0;
     lp.halation_amount = 1.0f;
     lp.diffusion_amount = 0.25f;
     lp.grain_amount = 1.0f;
-    lp.overscan_active = 0;
-    lp.date_imprint_active = 0;
+    lp.local_sky_ev = -1.2f;
+    lp.local_sky_horizon = 0.48f;
+    lp.local_subject_ev = 0.7f;
+    lp.local_subject_cx = 0.5f;
+    lp.local_subject_cy = 0.5f;
+    lp.local_brush_data = testBrushes;
+    lp.local_brush_count = 16u;
+    double gpuDbMs = 0.0;
+    lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &gpuDbMs);
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "[EXTREME-C2] GPU Dodge&Burn (SkyGND+Subj+16Brushes, 0 CPU pass): %{public}.2f ms (%{public}.1f FPS)",
+                 gpuDbMs, 1000.0 / std::max(0.1, gpuDbMs));
+    lp.local_sky_ev = 0.0f;
+    lp.local_subject_ev = 0.0f;
+    lp.local_brush_data = nullptr;
+    lp.local_brush_count = 0u;
+
+    // Reset standard flags & measure 6-core CPU baseline on 1280x800
     lp.force_cpu = 1;
     double liveCpuMs = 0.0;
     lumen_render_f32_to_rgba8(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), &liveCpuMs);
@@ -3788,15 +3815,15 @@ int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
     double mpixPerSec = (mp24WarmMs > 0.1) ? (24.0 / (mp24WarmMs / 1000.0)) : 0.0;
     std::snprintf(
         out_report, out_cap,
-        "V3.7 FP16+Poly 极限压测 (%s · %s)\n"
+        "V3.8 全GPU极速压测 (%s · %s)\n"
         "300帧 1280×800: 中位%.1fms (%.0fFPS) P99:%.1fms 温漂%+.1f%%\n"
         "耗时拆解: GPU执行%.1fms + 回读%.1fms · CPU对比 %.1fx\n"
-        "全36滤镜: %.1f~%.1fms · 满特效+片门+日期: %.1fms\n"
+        "全36滤镜: %.1f~%.1fms · GPU加减光16笔: %.1fms · 满特效: %.1fms\n"
         "高像素: 9.2MP %.1fms · 12.6MP(16b) %.1fms · 24MP %.1fms (%.0f MP/s)",
         lumen_vulkan_gpu_name(), gpuUsed ? "Vulkan 1.3" : "CPU",
         aMed, 1000.0 / std::max(0.1, aMed), aP99, thermalDriftPct,
         avgExec, avgRb, liveSpeedup,
-        bMin, bMax, worstMs,
+        bMin, bMax, gpuDbMs, worstMs,
         k4MedMs, mp12Rgba16Ms, mp24WarmMs, mpixPerSec
     );
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "%{public}s", out_report);
@@ -3828,6 +3855,11 @@ int32_t spk_ohos_lumen_render_rgba8_hist(
     const char* overscan_format,
     int32_t date_imprint_active,
     const char* date_imprint_text,
+    float local_sky_ev,
+    float local_sky_horizon,
+    float local_subject_ev,
+    const float* local_brush_data,
+    uint32_t local_brush_count,
     uint8_t* out_rgba8,
     uint32_t* out_luma64,
     uint32_t* out_r64,
@@ -3860,6 +3892,13 @@ int32_t spk_ohos_lumen_render_rgba8_hist(
     lp.date_imprint_active = date_imprint_active;
     lp.date_imprint_text = date_imprint_text ? date_imprint_text : "";
     lp.force_cpu = 0;
+    lp.local_sky_ev = local_sky_ev;
+    lp.local_sky_horizon = local_sky_horizon;
+    lp.local_subject_ev = local_subject_ev;
+    lp.local_subject_cx = 0.5f;
+    lp.local_subject_cy = 0.5f;
+    lp.local_brush_data = local_brush_data;
+    lp.local_brush_count = local_brush_count;
 
     uint32_t gpuHist[256] = {0};
     const bool wantHist = (out_luma64 && out_r64 && out_g64 && out_b64);

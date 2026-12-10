@@ -1,9 +1,9 @@
-# SpektraLab Harmony V3.7 全链路极限性能优化与真机压测报告
+# SpektraLab Harmony V3.8 全链路极限性能优化与真机压测报告
 
 - **评测日期**：2026-12-10
 - **测试真机**：Huawei nova 14 Pro（`MIA-AL00`，序列号 `4CY9K25422006588`）
 - **硬件与系统平台**：HarmonyOS NEXT API 26 · **`Maleoon 920C` GPU** · Vulkan `1.3.309` · `maxStorageBufferRange = 1024 MiB` · 纯仓颉（Cangjie 1.2.0 / SDK 26.0.1，零 `.ets` UI）+ 零 NAPI C FFI
-- **评测对象**：自研洁净室引擎 `LumenOptics`（V3.0 → V3.5 → V3.6 → V3.6.1 → **V3.7 FP16+Poly**）对比旧上游 81-nm Vulkan 引擎（`SpektraLab`）与 6 核 ARM64 C++20 SIMD CPU 后端
+- **评测对象**：自研洁净室引擎 `LumenOptics`（V3.0 → V3.5 → V3.6 → V3.6.1 → V3.7 → **V3.8 全 GPU 加减光 + 4T NEON**）对比旧上游 81-nm Vulkan 引擎（`SpektraLab`）与 6 核 ARM64 C++20 SIMD CPU 后端
 
 ---
 
@@ -18,12 +18,13 @@
 | `LumenOptics V3.5`（单 Pass GPU + CPU 辉光/直方图） | `1280×800` (1.02MP) | `18.0 ms`（含直方图 `~21.5 ms`） | `55.5 FPS` | `6.4×` | `66.7× – 90.4×` |
 | `LumenOptics V3.6`（4-Pass 全 GPU 首版） | `1280×800` (1.02MP) | `11.5 ms` | `87 FPS` | `9.5×` | `104× – 141×` |
 | `LumenOptics V3.6.1`（`fp16x4` 源 + `HOST_CACHED`） | `1280×800` (300帧连拍) | `11.7 ms`（单帧 `8.7 ms`） | `86 FPS`（单帧 `115 FPS`） | `18.2×` | `103× – 187×` |
-| **`LumenOptics V3.7`（`mediump` FP16 双发 + 多项式 EOTF/OETF + 单哈希颗粒）** | **`1280×800` (300帧连拍)** | **`9.04 ms`（峰值 `4.55 ms`!!）** | **`110.6 FPS`（峰值 `220 FPS`!!）** | **`25.6×`** | **`133× – 358×`** |
-| **`LumenOptics V3.7` 满特效 + 135 齿孔片门 + 石英日期** | **`1280×800` (最坏情况)** | **`9.88 ms`** | **`101.2 FPS`** | — | **`121× – 165×`** |
-| **`LumenOptics V3.7` FHD+ 全特效** | **`1920×1200` (2.3MP)** | **`13.53 ms`** | **`73.9 FPS` · `170.3 MP/s`** | — | — |
-| **`LumenOptics V3.7` 4K+ 20 帧持续连拍** | **`3840×2400` (9.2MP)** | **`40.66 ms`（CPU `1063.7 ms`）** | **`24.6 FPS` · `226.7 MP/s`** | **`26.2×`** | — |
-| **`LumenOptics V3.7` 手机主摄全像素 8-bit / 16-bit 归档** | **`4096×3072` (12.6MP)** | **`44.31 ms` / `43.20 ms` (16b)** | **`284.0` / `291.3 MP/s`** | — | — |
-| **`LumenOptics V3.7` 全画幅单反 RAW 极限压测** | **`6000×4000` (24.0MP)** | **`78.4 ms`（冷传 `177.7 ms`）** | **`12.8 FPS` · `306.0 MP/s`** | — | — |
+| **`LumenOptics V3.8`（全 GPU 加减光 + 4T NEON + FP16 双发）** | **`1280×800` (300帧连拍)** | **`9.43 ms`（峰值 `4.34 ms`!! P99 `11.79 ms`）** | **`106 FPS`（峰值 `230 FPS` · 温漂 `-2.3%`）** | **`11.4×–25.6×`** | **`127× – 375×`** |
+| **`LumenOptics V3.8` 着色器内 GPU 局部加减光（16笔+SkyGND）** | **`1280×800` (零CPU遍历)** | **`9.48 ms`** | **`105.5 FPS`** | — | **`127× – 172×`** |
+| **`LumenOptics V3.8` 满特效 + 135 齿孔片门 + 石英日期** | **`1280×800` (最坏情况)** | **`10.17 ms`** | **`98.3 FPS`** | — | **`118× – 160×`** |
+| **`LumenOptics V3.8` FHD+ 全特效** | **`1920×1200` (2.3MP)** | **`13.71 ms`** | **`72.9 FPS` · `168.0 MP/s`** | — | — |
+| **`LumenOptics V3.8` 4K+ 20 帧持续连拍** | **`3840×2400` (9.2MP)** | **`37.43 ms`（CPU `1060.6 ms`）** | **`26.7 FPS` · `246.2 MP/s`** | **`28.3×`** | — |
+| **`LumenOptics V3.8` 手机主摄全像素 8-bit / 16-bit 归档** | **`4096×3072` (12.6MP)** | **`41.39 ms` / `41.79 ms` (16b)** | **`304.0` / `301.1 MP/s`** | — | — |
+| **`LumenOptics V3.8` 全画幅单反 RAW 极限压测** | **`6000×4000` (24.0MP)** | **`76.7 ms`（冷传 `124.2 ms` / NEON打包 `20.7 ms`）** | **`13.0 FPS` · `312.8 MP/s`** | — | — |
 
 ### V3.6.1 → V3.7 极限五维压测直面对比（同一台 nova 14 Pro，同套 5 套件）
 
@@ -88,18 +89,19 @@ flowchart TD
 
 ---
 
-## 三、端到端实测日志摘要（nova 14 Pro `hilog` — V3.7 FP16+Poly）
+## 三、端到端实测日志摘要（nova 14 Pro `hilog` — V3.8 终极版）
 
 ```text
-21:06:36.612 [EXTREME-A] 1280x800 300f Burst: min=4.55 med=9.04 p95=10.46 p99=16.83 max=24.28 ms (110.6 FPS med) | first50=7.84 last50=9.17 drift=+17.0%
-21:06:36.612 [EXTREME-STAGE] 1280x800 Avg Breakdown: upload=0.007ms (hit=1) | gpuExec=7.13ms | readback=1.51ms | memFlags src=0x7 glow=0x7 dst=0xb
-21:06:36.949 [EXTREME-B] All-36-Presets Sweep (1280x800): min=8.17 med=9.48 max=11.99 ms (slowest=amber_portrait)
-21:06:36.959 [EXTREME-C] Worst-Case Full-Stack (1280x800 MaxGlow+Gate+Date+Hist): 9.88 ms (101.2 FPS)
-21:06:37.738 [EXTREME-D1] 1920x1200 (2.3MP): 13.53 ms (73.9 FPS | exec=10.27 rb=3.12 | 170.3 MPix/s)
-21:06:41.587 [EXTREME-D2] 3840x2400 (9.2MP 20f): med=40.66 max=42.35 ms (24.6 FPS | exec=26.38 rb=12.52 | 226.7 MPix/s) vs CPU=1063.7ms (26.2x)
-21:06:44.712 [EXTREME-D3a] 4096x3072 (12.6MP RGBA8): 44.31 ms (exec=35.34 rb=8.89 | 284.0 MPix/s)
-21:06:46.417 [EXTREME-D3b] 4096x3072 (12.6MP 16-bit RGBA16): 43.20 ms (exec=31.10 rb=11.98 | 291.3 MPix/s)
-21:06:52.154 [EXTREME-D4] 6000x4000 (24.0MP DSLR): cold=177.7ms (fp16Pack=51.6ms) | warm=78.4ms (exec=62.4 rb=15.9 | 306.0 MPix/s)
+23:45:51.673 [EXTREME-A] 1280x800 300f Burst: min=4.34 med=9.43 p95=10.50 p99=11.79 max=21.74 ms (106.0 FPS med) | first50=9.44 last50=9.22 drift=-2.3%
+23:45:51.673 [EXTREME-STAGE] 1280x800 Avg Breakdown: upload=0.008ms (hit=1) | gpuExec=7.64ms | readback=1.41ms | memFlags src=0x7 glow=0x7 dst=0xb
+23:45:52.008 [EXTREME-B] All-36-Presets Sweep (1280x800): min=8.38 med=9.25 max=10.72 ms (slowest=lumen_pro400h)
+23:45:52.018 [EXTREME-C] Worst-Case Full-Stack (1280x800 MaxGlow+Gate+Date+Hist): 10.17 ms (98.3 FPS)
+23:45:52.028 [EXTREME-C2] GPU Dodge&Burn (SkyGND+Subj+16Brushes, 0 CPU pass): 9.48 ms (105.5 FPS)
+23:45:52.816 [EXTREME-D1] 1920x1200 (2.3MP): 13.71 ms (72.9 FPS | exec=10.35 rb=3.26 | 168.0 MPix/s)
+23:45:56.605 [EXTREME-D2] 3840x2400 (9.2MP 20f): med=37.43 max=42.87 ms (26.7 FPS | exec=24.30 rb=11.98 | 246.2 MPix/s) vs CPU=1060.6ms (28.3x)
+23:45:59.656 [EXTREME-D3a] 4096x3072 (12.6MP RGBA8): 41.39 ms (exec=32.42 rb=8.90 | 304.0 MPix/s)
+23:46:01.344 [EXTREME-D3b] 4096x3072 (12.6MP 16-bit RGBA16): 41.79 ms (exec=29.27 rb=12.46 | 301.1 MPix/s)
+23:46:07.090 [EXTREME-D4] 6000x4000 (24.0MP DSLR): cold=124.2ms (fp16Pack=20.7ms) | warm=76.7ms (exec=60.3 rb=16.3 | 312.8 MPix/s)
 ```
 
 ---
