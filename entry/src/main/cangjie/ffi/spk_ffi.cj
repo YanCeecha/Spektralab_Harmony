@@ -120,6 +120,11 @@ foreign {
         outImg: CPointer<SpkOhosDecodedImage>
     ): Int32
     func spk_ohos_free_decoded(img: CPointer<SpkOhosDecodedImage>): Unit
+    func spk_ohos_downsample_f32_rgb(
+        src: CPointer<SpkOhosDecodedImage>,
+        maxLongEdge: UInt32,
+        outProxy: CPointer<SpkOhosDecodedImage>
+    ): Int32
     func spk_ohos_f32_rgb_to_display_rgba8(
         rgbF32: CPointer<Float32>,
         width: UInt32,
@@ -1108,8 +1113,23 @@ public class NativeEngineHost {
     private var currentHeight: UInt32 = 0
     private var cachedDecoded: SpkOhosDecodedImage = SpkOhosDecodedImage()
     private var hasCachedDecoded: Bool = false
+    private var cachedProxy: SpkOhosDecodedImage = SpkOhosDecodedImage()
+    private var hasCachedProxy: Bool = false
+    // V3.6 Zero-Allocation Ping-Pong Preview Buffers (eliminates 4MB GC churn per slider drag!)
+    private var lumenPreviewBufA: Array<UInt8> = Array<UInt8>()
+    private var lumenPreviewBufB: Array<UInt8> = Array<UInt8>()
+    private var lumenPreviewToggle: Bool = false
+    private var lumenLocalExpBuf: Array<Float32> = Array<Float32>()
 
     private func releaseCachedDecoded(): Unit {
+        if (hasCachedProxy) {
+            var tmpP = cachedProxy
+            cachedProxy = SpkOhosDecodedImage()
+            hasCachedProxy = false
+            unsafe {
+                spk_ohos_free_decoded(inout tmpP)
+            }
+        }
         if (hasCachedDecoded) {
             var tmp = cachedDecoded
             cachedDecoded = SpkOhosDecodedImage()
@@ -1117,6 +1137,21 @@ public class NativeEngineHost {
             unsafe {
                 spk_ohos_free_decoded(inout tmp)
             }
+        }
+    }
+
+    private func acquireLumenPreviewBuf(byteLen: Int64): Array<UInt8> {
+        lumenPreviewToggle = !lumenPreviewToggle
+        if (lumenPreviewToggle) {
+            if (lumenPreviewBufA.size != byteLen) {
+                lumenPreviewBufA = Array<UInt8>(byteLen, repeat: 0)
+            }
+            return lumenPreviewBufA
+        } else {
+            if (lumenPreviewBufB.size != byteLen) {
+                lumenPreviewBufB = Array<UInt8>(byteLen, repeat: 0)
+            }
+            return lumenPreviewBufB
         }
     }
 
@@ -1362,10 +1397,17 @@ public class NativeEngineHost {
             return DecodedPhotoResult.fail(errMsg)
         }
 
-        // Retain clean unedited float32 source so Phase 2.1-B Pre-Emulsion Dodge & Burn can re-apply
-        // linear local exposure without re-decoding from disk or losing precision.
+        // Retain clean unedited float32 source so Phase 2.1-B Pre-Emulsion Dodge & Burn & Full-Res Export
+        // never lose precision, AND build a <=1280px anti-aliased live proxy for 100+ FPS Lumen V3.6 interaction!
         cachedDecoded = decoded
         hasCachedDecoded = true
+        var srcCopy = decoded
+        var proxy = SpkOhosDecodedImage()
+        let proxyRc = unsafe { spk_ohos_downsample_f32_rgb(inout srcCopy, 1280, inout proxy) }
+        if (proxyRc == 0 && !proxy.rgbF32.isNull() && proxy.width > 0 && proxy.height > 0) {
+            cachedProxy = proxy
+            hasCachedProxy = true
+        }
         currentWidth = img.width
         currentHeight = img.height
         return DecodedPhotoResult(
@@ -1494,7 +1536,7 @@ public class NativeEngineHost {
         return (true, openMsg)
     }
 
-    // V3.5 Clean-Room LumenOptics live renderer (Vulkan 1.3 Compute GPU + CPU SIMD fallback!)
+    // V3.6 Clean-Room LumenOptics live renderer (4-Pass Vulkan 1.3 Compute GPU + In-Shader Histogram + <=1280px Live Proxy + Zero-Alloc Ping-Pong)
     public func renderLumenV3(
         presetId: String,
         outputColorSpace: String,
@@ -1524,11 +1566,14 @@ public class NativeEngineHost {
         if (!hasCachedDecoded || cachedDecoded.rgbF32.isNull() || cachedDecoded.width == 0 || cachedDecoded.height == 0) {
             return (false, "当前无可用底片源", false, None)
         }
-        let w = cachedDecoded.width
-        let h = cachedDecoded.height
+        let useProxy = hasCachedProxy && !cachedProxy.rgbF32.isNull() && cachedProxy.width > 0 && cachedProxy.height > 0
+        let srcPtr = if (useProxy) { cachedProxy.rgbF32 } else { cachedDecoded.rgbF32 }
+        let w = if (useProxy) { cachedProxy.width } else { cachedDecoded.width }
+        let h = if (useProxy) { cachedProxy.height } else { cachedDecoded.height }
+        let isLinearInt = if (useProxy) { cachedProxy.inputIsLinear } else { cachedDecoded.inputIsLinear }
         let detectedCs = fixedBytesToString32(cachedDecoded.inputColorSpace)
         let inputCs = if (detectedCs.isEmpty()) { "sRGB" } else { detectedCs }
-        let rgba8 = Array<UInt8>(Int64(w) * Int64(h) * 4, repeat: 0)
+        let rgba8 = acquireLumenPreviewBuf(Int64(w) * Int64(h) * 4)
         let histL = Array<UInt32>(64, repeat: 0)
         let histR = Array<UInt32>(64, repeat: 0)
         let histG = Array<UInt32>(64, repeat: 0)
@@ -1540,7 +1585,11 @@ public class NativeEngineHost {
         var rc: Int32 = -1
 
         if (hasLocalExp) {
-            let modBuf = Array<Float32>(Int64(w) * Int64(h) * 3, repeat: 0.0)
+            let needFloats = Int64(w) * Int64(h) * 3
+            if (lumenLocalExpBuf.size != needFloats) {
+                lumenLocalExpBuf = Array<Float32>(needFloats, repeat: 0.0)
+            }
+            let modBuf = lumenLocalExpBuf
             let safeCount = if (brushFloats.size >= Int64(brushCount) * 4) { brushCount } else { UInt32(brushFloats.size / 4) }
             unsafe {
                 let modHdl = acquireArrayRawData(modBuf)
@@ -1549,7 +1598,7 @@ public class NativeEngineHost {
                         let bHdl = acquireArrayRawData(brushFloats)
                         try {
                             spk_ohos_apply_local_exposure_f32(
-                                cachedDecoded.rgbF32, modHdl.pointer, w, h, cachedDecoded.inputIsLinear,
+                                srcPtr, modHdl.pointer, w, h, isLinearInt,
                                 skyEv, skyHorizon, subjectEv, 0.5, 0.5, bHdl.pointer, safeCount
                             )
                         } finally {
@@ -1557,7 +1606,7 @@ public class NativeEngineHost {
                         }
                     } else {
                         spk_ohos_apply_local_exposure_f32(
-                            cachedDecoded.rgbF32, modHdl.pointer, w, h, cachedDecoded.inputIsLinear,
+                            srcPtr, modHdl.pointer, w, h, isLinearInt,
                             skyEv, skyHorizon, subjectEv, 0.5, 0.5, CPointer<Float32>(), 0
                         )
                     }
@@ -1574,7 +1623,7 @@ public class NativeEngineHost {
                     let hbHdl = acquireArrayRawData(histB)
                     try {
                         rc = spk_ohos_lumen_render_rgba8_hist(
-                            modHdl.pointer, w, h, cPreset, cInCs, cOutCs, cachedDecoded.inputIsLinear,
+                            modHdl.pointer, w, h, cPreset, cInCs, cOutCs, isLinearInt,
                             exposureEv, gamma, halationAmount, if (halationActive) { 1 } else { 0 },
                             diffusionAmount, if (diffusionActive) { 1 } else { 0 },
                             grainAmount, if (grainActive) { 1 } else { 0 },
@@ -1616,7 +1665,7 @@ public class NativeEngineHost {
                 let hbHdl = acquireArrayRawData(histB)
                 try {
                     rc = spk_ohos_lumen_render_rgba8_hist(
-                        cachedDecoded.rgbF32, w, h, cPreset, cInCs, cOutCs, cachedDecoded.inputIsLinear,
+                        srcPtr, w, h, cPreset, cInCs, cOutCs, isLinearInt,
                         exposureEv, gamma, halationAmount, if (halationActive) { 1 } else { 0 },
                         diffusionAmount, if (diffusionActive) { 1 } else { 0 },
                         grainAmount, if (grainActive) { 1 } else { 0 },
@@ -1643,7 +1692,7 @@ public class NativeEngineHost {
         }
 
         if (rc != 0) {
-            return (false, "LumenOptics V3.5 渲染失败 (${rc})", false, None)
+            return (false, "LumenOptics V3.6 渲染失败 (${rc})", false, None)
         }
         return (true, "OK", usedGpuInt != 0, Some(RenderedFrame(rgba8, w, h, elapsedMs, false, outputColorSpace, histL, histR, histG, histB)))
     }

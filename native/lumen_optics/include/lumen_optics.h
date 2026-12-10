@@ -8,13 +8,13 @@ extern "C" {
 #endif
 
 /*
- * LumenOptics V3.5 — Clean-Room Self-Developed Vulkan Compute + C++20 Optical Engine
+ * LumenOptics V3.6 — Clean-Room Self-Developed 4-Pass Vulkan 1.3 Compute Optical Engine
  *
  * Clean-Room Guarantee:
  *   100% independently authored from public CIE 1931/2006 colorimetry, ACEScg AP1 working
  *   space, least-squares fitted 5-parameter Logistic H&D sensitometry (36 profiles),
- *   multi-scale Fresnel/Mie/Anamorphic PSF, density-weighted stochastic grain, clean-room
- *   Vulkan 1.3 Compute Shader (SPIR-V), and clean-room 135/120/XPAN film gate + quartz date.
+ *   100% GPU-resident multi-scale Fresnel/Mie/Anamorphic PSF + shared-memory histogram,
+ *   density-weighted stochastic grain, and clean-room 135/120/XPAN film gate + quartz date.
  *   Zero upstream SpektraLab / spektrafilm code, volk, or curve arrays.
  */
 
@@ -72,13 +72,25 @@ int32_t lumen_render_f32_to_rgba16(
     double* out_elapsed_ms
 );
 
-/* Fast preview path: renders directly to RGBA8 via Vulkan Compute GPU (or CPU fallback) */
+/* Fast preview path: renders directly to RGBA8 via 4-Pass Vulkan Compute GPU (or CPU fallback) */
 int32_t lumen_render_f32_to_rgba8(
     const float* src_rgb_f32,
     uint32_t width,
     uint32_t height,
     const LumenRenderParams* params,
     uint8_t* dst_rgba8,
+    double* out_elapsed_ms
+);
+
+/* Fast preview + in-shader GPU 64-bin Luma/R/G/B histogram (256 uints: [0..63]L, [64..127]R, [128..191]G, [192..255]B).
+ * When GPU path executes, *out_hist256 is filled on GPU with zero extra CPU frame scan! */
+int32_t lumen_render_f32_to_rgba8_hist(
+    const float* src_rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const LumenRenderParams* params,
+    uint8_t* dst_rgba8,
+    uint32_t* out_hist256,
     double* out_elapsed_ms
 );
 

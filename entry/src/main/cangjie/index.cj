@@ -5109,7 +5109,7 @@ class EntryView {
                 }
 
                 Row {
-                    Button(if (this.isRunningLumenBench) { "压测中..." } else { "Lumen V3.5 GPU/CPU 对决" })
+                    Button(if (this.isRunningLumenBench) { "压测中..." } else { "Lumen V3.6 GPU/CPU 对决" })
                         .fontSize(10)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Color(DarkroomTheme.BG_ROOT))

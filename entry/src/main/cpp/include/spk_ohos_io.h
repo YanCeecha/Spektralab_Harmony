@@ -74,6 +74,14 @@ int32_t spk_ohos_generate_sample_f32(
 /* Free rgb_f32 allocated by decode / generate helpers. */
 void spk_ohos_free_decoded(spk_ohos_decoded_image* img);
 
+/* Build an anti-aliased area-averaged <= max_long_edge live proxy from a high-res decoded float32 image.
+ * Returns 0 if proxy was built into out_proxy, 1 if source is already <= max_long_edge, <0 on error. */
+int32_t spk_ohos_downsample_f32_rgb(
+    const spk_ohos_decoded_image* src,
+    uint32_t max_long_edge,
+    spk_ohos_decoded_image* out_proxy
+);
+
 /* Convert tightly-packed float32 RGB into color-managed RGBA8888 for "Before" preview.
  * Handles linear ProPhoto RGB (from LibRaw), Display P3, Adobe RGB, and sRGB sources,
  * outputting either Display P3 (dst_is_p3 != 0) or sRGB (dst_is_p3 == 0) encoded RGBA8. */

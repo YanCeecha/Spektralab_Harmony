@@ -201,9 +201,9 @@ static void applyCleanRoomFilmGateAndDate(
         const char* fmt = p->overscan_format ? p->overscan_format : "135";
         const bool isPolaroid = (std::strcmp(fmt, "polaroid") == 0);
         const bool is120 = (std::strcmp(fmt, "120") == 0);
-        const uint32_t topBand = std::max(10u, static_cast<uint32_t>(h * (isPolaroid ? 0.055f : 0.085f)));
-        const uint32_t botBand = std::max(10u, static_cast<uint32_t>(h * (isPolaroid ? 0.16f : 0.085f)));
-        const uint32_t sideBand = std::max(8u, static_cast<uint32_t>(w * (isPolaroid ? 0.055f : 0.025f)));
+        const uint32_t topBand = std::max(10u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(h) * (isPolaroid ? 0.055f : 0.085f))));
+        const uint32_t botBand = std::max(10u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(h) * (isPolaroid ? 0.16f : 0.085f))));
+        const uint32_t sideBand = std::max(8u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(w) * (isPolaroid ? 0.055f : 0.025f))));
 
         const uint8_t bgR = isPolaroid ? 244 : 11;
         const uint8_t bgG = isPolaroid ? 242 : 12;
@@ -223,12 +223,12 @@ static void applyCleanRoomFilmGateAndDate(
         if (!isPolaroid && !is120) {
             const uint32_t nHoles = 8u;
             const float pitch = static_cast<float>(w) / static_cast<float>(nHoles);
-            const uint32_t holeW = std::max(8u, static_cast<uint32_t>(pitch * 0.42f));
-            const uint32_t holeH = std::max(6u, static_cast<uint32_t>(topBand * 0.50f));
+            const uint32_t holeW = std::max(8u, static_cast<uint32_t>(static_cast<int32_t>(pitch * 0.42f)));
+            const uint32_t holeH = std::max(6u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(topBand) * 0.50f)));
             const uint32_t topY0 = (topBand - holeH) / 2u;
             const uint32_t botY0 = h - botBand + (botBand - holeH) / 2u;
             for (uint32_t i = 0; i < nHoles; ++i) {
-                uint32_t x0 = static_cast<uint32_t>(i * pitch + (pitch - holeW) * 0.5f);
+                uint32_t x0 = static_cast<uint32_t>(std::max(0, static_cast<int32_t>(static_cast<float>(i) * pitch + (pitch - static_cast<float>(holeW)) * 0.5f)));
                 for (uint32_t dy = 0; dy < holeH; ++dy) {
                     for (uint32_t dx = 0; dx < holeW; ++dx) {
                         bool corner = ((dx < 2 || dx >= holeW - 2) && (dy < 2 || dy >= holeH - 2));
@@ -250,8 +250,8 @@ static void applyCleanRoomFilmGateAndDate(
         const uint32_t charW = 6u * scale;
         const uint32_t charH = 7u * scale;
         const uint32_t totalW = static_cast<uint32_t>(len) * charW;
-        const uint32_t marginX = std::max(16u, static_cast<uint32_t>(w * 0.055f));
-        const uint32_t marginY = std::max(16u, static_cast<uint32_t>(h * (p->overscan_active ? 0.115f : 0.06f)));
+        const uint32_t marginX = std::max(16u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(w) * 0.055f)));
+        const uint32_t marginY = std::max(16u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(h) * (p->overscan_active ? 0.115f : 0.06f))));
         if (w <= totalW + marginX || h <= charH + marginY) return;
 
         const uint32_t startX = w - marginX - totalW;
@@ -297,6 +297,7 @@ static int32_t renderInternal(
     uint32_t height,
     const LumenRenderParams* p,
     void* dstOut,
+    uint32_t* outHist256,
     double* outElapsedMs
 ) {
     if (!srcRgb || !p || !dstOut || width == 0 || height == 0) {
@@ -336,65 +337,30 @@ static int32_t renderInternal(
         : 0.0f;
     const uint32_t grainSeed = (p->grain_seed != 0) ? p->grain_seed : 2026081u;
 
-    // Stage 1: Quarter-res separable Fresnel Halation & Mie Diffusion maps (O(N/16), ~3 ms!)
-    uint32_t gw = 0, gh = 0;
-    std::vector<float> halMap;
-    std::vector<float> difMap;
+    // Quarter-res optical PSF grid dimensions & blur radii (computed in O(1), zero allocation!)
+    uint32_t ds = (std::max(width, height) > 1600u) ? 8u : 4u;
+    uint32_t gw = needPsf ? std::max(1u, width / ds) : 0u;
+    uint32_t gh = needPsf ? std::max(1u, height / ds) : 0u;
+    LumenBlurRadii radii{ 0, 0, 0 };
     if (needPsf) {
-        const uint32_t ds = (std::max(width, height) > 1600u) ? 8u : 4u;
-        gw = std::max(1u, width / ds);
-        gh = std::max(1u, height / ds);
-        const size_t gN = static_cast<size_t>(gw) * gh * 3;
-        halMap.assign(gN, 0.0f);
-        difMap.assign(gN, 0.0f);
-        std::vector<float> tmp(gN, 0.0f);
-
-        for (uint32_t gy = 0; gy < gh; ++gy) {
-            uint32_t sy = std::min(height - 1u, gy * ds + ds / 2u);
-            for (uint32_t gx = 0; gx < gw; ++gx) {
-                uint32_t sx = std::min(width - 1u, gx * ds + ds / 2u);
-                const float* sp = srcRgb + (static_cast<size_t>(sy) * width + sx) * 3;
-                float r = isLin ? std::max(0.0f, sp[0]) : srgbToLinear(sp[0]);
-                float g = isLin ? std::max(0.0f, sp[1]) : srgbToLinear(sp[1]);
-                float b = isLin ? std::max(0.0f, sp[2]) : srgbToLinear(sp[2]);
-                Vec3 ap = mulMat3(inToAp1, { r, g, b });
-                ap.x = std::max(0.0f, ap.x * expGain * wTr);
-                ap.y = std::max(0.0f, ap.y * expGain * wTg);
-                ap.z = std::max(0.0f, ap.z * expGain * wTb);
-
-                const size_t gi = (static_cast<size_t>(gy) * gw + gx) * 3;
-                float lum = 0.272f * ap.x + 0.674f * ap.y + 0.054f * ap.z;
-                if (lum > prof.halationThreshold) {
-                    float ex = std::min(5.0f, (lum - prof.halationThreshold) * 1.85f);
-                    halMap[gi + 0] = ex * prof.halationColor[0];
-                    halMap[gi + 1] = ex * prof.halationColor[1];
-                    halMap[gi + 2] = ex * prof.halationColor[2];
-                }
-                float dEx = std::max(0.0f, lum - 0.35f);
-                difMap[gi + 0] = ap.x * clampf(dEx, 0.0f, 1.5f);
-                difMap[gi + 1] = ap.y * clampf(dEx, 0.0f, 1.5f);
-                difMap[gi + 2] = ap.z * clampf(dEx, 0.0f, 1.5f);
-            }
-        }
-
         const float shortEdge = static_cast<float>(std::min(gw, gh));
         if (halAmt > 0.01f) {
-            int hr = std::max(2, static_cast<int>(shortEdge * prof.halationRadiusPct * 1.4f));
-            separableBoxBlurRgb(halMap, tmp, gw, gh, hr, hr, 2);
+            radii.halRadius = std::max(2, static_cast<int32_t>(shortEdge * prof.halationRadiusPct * 1.4f));
         }
         if (difAmt > 0.01f || anaAmt > 0.01f) {
-            int dr = std::max(2, static_cast<int>(shortEdge * prof.diffusionRadiusPct * 1.5f));
-            int dxR = (anaAmt > 0.01f) ? std::max(dr * 3, 10) : dr;
-            int dyR = (anaAmt > 0.01f) ? std::max(1, dr / 2) : dr;
-            separableBoxBlurRgb(difMap, tmp, gw, gh, dxR, dyR, 2);
+            int32_t dr = std::max(2, static_cast<int32_t>(shortEdge * prof.diffusionRadiusPct * 1.5f));
+            radii.difRx = (anaAmt > 0.01f) ? std::max(dr * 3, 10) : dr;
+            radii.difRy = (anaAmt > 0.01f) ? std::max(1, dr / 2) : dr;
         }
     }
 
     // -------------------------------------------------------------------------
-    // Stage 2..6 Fast Path: Clean-Room Vulkan 1.3 Compute GPU Execution
+    // V3.6 100% GPU-Resident 4-Pass Single-CommandBuffer Vulkan 1.3 Compute Path
+    // Zero CPU glow downsample, zero CPU blur, zero CPU histogram!
     // -------------------------------------------------------------------------
     bool usedGpu = false;
     if (p->force_cpu == 0 && static_cast<uint64_t>(width) * height >= 65536ULL) {
+        constexpr float kLog2Of10 = 3.321928095f;
         LumenGpuUbo ubo{};
         ubo.dims[0] = width;
         ubo.dims[1] = height;
@@ -406,6 +372,8 @@ static int32_t renderInternal(
         ubo.flags[3] = prof.isInfrared ? 1u : 0u;
         ubo.flags2[0] = OUTPUT_16BIT ? 1u : 0u;
         ubo.flags2[1] = grainSeed;
+        ubo.flags2[2] = (!OUTPUT_16BIT && outHist256 != nullptr) ? 1u : 0u;
+        ubo.flags2[3] = 0u;
 
         for (int c = 0; c < 3; ++c) {
             ubo.inToAp1Row0[c] = inToAp1.m[0][c];
@@ -418,13 +386,16 @@ static int32_t renderInternal(
             ubo.specMixRow1[c] = prof.spectralMix[1][c];
             ubo.specMixRow2[c] = prof.spectralMix[2][c];
             ubo.hdContrast[c] = prof.hdContrast[c] * gammaMult;
-            ubo.hdMidpoint[c] = prof.hdMidpoint[c];
+            // Pre-convert H&D midpoint to log2 domain for single-cycle GPU exp2/log2 identity
+            ubo.hdMidpoint[c] = (prof.hdMidpoint[c] - 0.56f) * kLog2Of10;
             ubo.hdShoulder[c] = prof.hdShoulder[c];
-            ubo.dMin[c] = prof.dMin[c];
-            ubo.dMax[c] = prof.dMax[c];
+            float dBase = prof.dMin[c] * 0.12f;
+            ubo.dMin[c] = dBase;
+            ubo.dMax[c] = prof.dMax[c] - dBase;
             ubo.shadowTint[c] = prof.shadowTint[c];
             ubo.highlightTint[c] = prof.highlightTint[c];
             ubo.anaColor[c] = prof.anamorphicColor[c];
+            ubo.halColor[c] = prof.halationColor[c];
         }
         ubo.gainRgb[0] = expGain * wTr * prof.wbGain[0] * headGainR;
         ubo.gainRgb[1] = expGain * wTg * prof.wbGain[1] * headGainG;
@@ -436,13 +407,16 @@ static int32_t renderInternal(
         ubo.dMin[3] = anaAmt;
         ubo.dMax[3] = grainAmp;
         ubo.shadowTint[3] = prof.grainColorNoise;
+        ubo.highlightTint[3] = prof.halationThreshold;
+        ubo.rawGain[0] = expGain * wTr;
+        ubo.rawGain[1] = expGain * wTg;
+        ubo.rawGain[2] = expGain * wTb;
+        ubo.rawGain[3] = 0.0f;
 
         const uint32_t dstBytes = width * height * (OUTPUT_16BIT ? 8u : 4u);
-        usedGpu = lumenVulkanDispatch(
-            srcRgb, width, height,
-            needPsf ? halMap.data() : nullptr,
-            needPsf ? difMap.data() : nullptr,
-            gw, gh, ubo, dstOut, dstBytes
+        usedGpu = lumenVulkanDispatchFullGpu(
+            srcRgb, width, height, gw, gh, radii, ubo, dstOut, dstBytes,
+            (!OUTPUT_16BIT) ? outHist256 : nullptr
         );
     }
 
@@ -450,6 +424,51 @@ static int32_t renderInternal(
         gLastRenderUsedGpu.store(1);
     } else {
         gLastRenderUsedGpu.store(0);
+        // CPU Fallback Stage 1: Quarter-res separable Fresnel Halation & Mie Diffusion maps
+        std::vector<float> halMap;
+        std::vector<float> difMap;
+        if (needPsf) {
+            const size_t gN = static_cast<size_t>(gw) * gh * 3;
+            halMap.assign(gN, 0.0f);
+            difMap.assign(gN, 0.0f);
+            std::vector<float> tmp(gN, 0.0f);
+
+            for (uint32_t gy = 0; gy < gh; ++gy) {
+                uint32_t sy = std::min(height - 1u, gy * ds + ds / 2u);
+                for (uint32_t gx = 0; gx < gw; ++gx) {
+                    uint32_t sx = std::min(width - 1u, gx * ds + ds / 2u);
+                    const float* sp = srcRgb + (static_cast<size_t>(sy) * width + sx) * 3;
+                    float r = isLin ? std::max(0.0f, sp[0]) : srgbToLinear(sp[0]);
+                    float g = isLin ? std::max(0.0f, sp[1]) : srgbToLinear(sp[1]);
+                    float b = isLin ? std::max(0.0f, sp[2]) : srgbToLinear(sp[2]);
+                    Vec3 ap = mulMat3(inToAp1, { r, g, b });
+                    ap.x = std::max(0.0f, ap.x * expGain * wTr);
+                    ap.y = std::max(0.0f, ap.y * expGain * wTg);
+                    ap.z = std::max(0.0f, ap.z * expGain * wTb);
+
+                    const size_t gi = (static_cast<size_t>(gy) * gw + gx) * 3;
+                    float lum = 0.272f * ap.x + 0.674f * ap.y + 0.054f * ap.z;
+                    if (lum > prof.halationThreshold) {
+                        float ex = std::min(5.0f, (lum - prof.halationThreshold) * 1.85f);
+                        halMap[gi + 0] = ex * prof.halationColor[0];
+                        halMap[gi + 1] = ex * prof.halationColor[1];
+                        halMap[gi + 2] = ex * prof.halationColor[2];
+                    }
+                    float dEx = std::max(0.0f, lum - 0.35f);
+                    difMap[gi + 0] = ap.x * clampf(dEx, 0.0f, 1.5f);
+                    difMap[gi + 1] = ap.y * clampf(dEx, 0.0f, 1.5f);
+                    difMap[gi + 2] = ap.z * clampf(dEx, 0.0f, 1.5f);
+                }
+            }
+
+            if (radii.halRadius > 0) {
+                separableBoxBlurRgb(halMap, tmp, gw, gh, radii.halRadius, radii.halRadius, 2);
+            }
+            if (radii.difRx > 0 || radii.difRy > 0) {
+                separableBoxBlurRgb(difMap, tmp, gw, gh, radii.difRx, radii.difRy, 2);
+            }
+        }
+
         // Fallback: 6-Thread Parallel C++20 SIMD CPU Execution
         const uint32_t hwThreads = std::thread::hardware_concurrency();
         const uint32_t numThreads = std::max(1u, std::min(hwThreads > 0 ? hwThreads : 4u, (height >= 256u) ? 6u : 1u));
@@ -634,7 +653,7 @@ static int32_t renderInternal(
 extern "C" {
 
 const char* lumen_version(void) {
-    return "LumenOptics 3.5.0-cleanroom (Vulkan 1.3 Compute + 36 Fitted Optical Profiles)";
+    return "LumenOptics 3.6.0-cleanroom (4-Pass Vulkan 1.3 Compute GPU + In-Shader Histogram)";
 }
 
 uint32_t lumen_preset_count(void) {
@@ -669,7 +688,7 @@ int32_t lumen_render_f32_to_rgba16(
     uint16_t* dst_rgba16,
     double* out_elapsed_ms
 ) {
-    return renderInternal<true>(src_rgb_f32, width, height, params, dst_rgba16, out_elapsed_ms);
+    return renderInternal<true>(src_rgb_f32, width, height, params, dst_rgba16, nullptr, out_elapsed_ms);
 }
 
 int32_t lumen_render_f32_to_rgba8(
@@ -680,7 +699,19 @@ int32_t lumen_render_f32_to_rgba8(
     uint8_t* dst_rgba8,
     double* out_elapsed_ms
 ) {
-    return renderInternal<false>(src_rgb_f32, width, height, params, dst_rgba8, out_elapsed_ms);
+    return renderInternal<false>(src_rgb_f32, width, height, params, dst_rgba8, nullptr, out_elapsed_ms);
+}
+
+int32_t lumen_render_f32_to_rgba8_hist(
+    const float* src_rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const LumenRenderParams* params,
+    uint8_t* dst_rgba8,
+    uint32_t* out_hist256,
+    double* out_elapsed_ms
+) {
+    return renderInternal<false>(src_rgb_f32, width, height, params, dst_rgba8, out_hist256, out_elapsed_ms);
 }
 
 } // extern "C"

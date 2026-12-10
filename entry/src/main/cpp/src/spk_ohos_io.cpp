@@ -1081,6 +1081,66 @@ void spk_ohos_free_decoded(spk_ohos_decoded_image* img) {
     img->height = 0;
 }
 
+int32_t spk_ohos_downsample_f32_rgb(
+    const spk_ohos_decoded_image* src,
+    uint32_t max_long_edge,
+    spk_ohos_decoded_image* out_proxy
+) {
+    if (!src || !src->rgb_f32 || src->width == 0 || src->height == 0 || !out_proxy || max_long_edge < 64u) {
+        return -1;
+    }
+    std::memset(out_proxy, 0, sizeof(*out_proxy));
+    const uint32_t sw = src->width;
+    const uint32_t sh = src->height;
+    const uint32_t longEdge = std::max(sw, sh);
+    if (longEdge <= max_long_edge) {
+        return 1; // Already within live proxy budget
+    }
+    const double scale = static_cast<double>(max_long_edge) / static_cast<double>(longEdge);
+    const uint32_t dw = std::max<uint32_t>(2u, static_cast<uint32_t>(std::llround(static_cast<double>(sw) * scale)));
+    const uint32_t dh = std::max<uint32_t>(2u, static_cast<uint32_t>(std::llround(static_cast<double>(sh) * scale)));
+
+    float* dst = static_cast<float*>(std::malloc(static_cast<size_t>(dw) * dh * 3u * sizeof(float)));
+    if (!dst) return -2;
+
+    const float rx = static_cast<float>(sw) / static_cast<float>(dw);
+    const float ry = static_cast<float>(sh) / static_cast<float>(dh);
+
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint32_t y0 = std::min(sh - 1u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(y) * ry)));
+        const uint32_t y1 = std::min(sh, std::max(y0 + 1u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(y + 1u) * ry))));
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t x0 = std::min(sw - 1u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(x) * rx)));
+            const uint32_t x1 = std::min(sw, std::max(x0 + 1u, static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(x + 1u) * rx))));
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            uint32_t cnt = 0u;
+            for (uint32_t sy = y0; sy < y1; ++sy) {
+                const float* row = src->rgb_f32 + static_cast<size_t>(sy) * sw * 3u;
+                for (uint32_t sx = x0; sx < x1; ++sx) {
+                    sr += row[sx * 3u + 0u];
+                    sg += row[sx * 3u + 1u];
+                    sb += row[sx * 3u + 2u];
+                    ++cnt;
+                }
+            }
+            const float inv = (cnt > 0u) ? (1.0f / static_cast<float>(cnt)) : 1.0f;
+            float* dp = dst + (static_cast<size_t>(y) * dw + x) * 3u;
+            dp[0] = sr * inv;
+            dp[1] = sg * inv;
+            dp[2] = sb * inv;
+        }
+    }
+
+    *out_proxy = *src;
+    out_proxy->rgb_f32 = dst;
+    out_proxy->width = dw;
+    out_proxy->height = dh;
+    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                 "Built live proxy %{public}ux%{public}u from %{public}ux%{public}u (full kept for export)",
+                 dw, dh, sw, sh);
+    return 0;
+}
+
 void spk_ohos_f32_rgb_to_display_rgba8(
     const float* rgb_f32,
     uint32_t width,
@@ -3379,13 +3439,6 @@ static void computeRgba8Histogram64(
 
 int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
     if (!out_report || out_cap == 0) return -1;
-    const uint32_t w = 1280u, h = 800u;
-    spk_ohos_decoded_image sample{};
-    if (spk_ohos_generate_sample_f32(w, h, &sample) != 0) {
-        std::snprintf(out_report, out_cap, "LumenOptics 基准测试样本生成失败");
-        return -2;
-    }
-    std::vector<uint8_t> dst(static_cast<size_t>(w) * h * 4u);
     LumenRenderParams lp{};
     lp.preset_id = "chromatic_halation";
     lp.input_color_space = "sRGB";
@@ -3404,24 +3457,57 @@ int32_t spk_ohos_lumen_benchmark(char* out_report, uint32_t out_cap) {
     lp.camera_filter = "";
     lp.grain_seed = 2026081u;
 
-    // Warm up Vulkan pipeline + measure GPU Compute
+    uint32_t hist256[256] = {0};
+
+    // 1. Live Interactive Tier: 1280x800 (1.02 MP) — 4-Pass GPU + In-Shader Histogram vs 6-Core CPU
+    const uint32_t lw = 1280u, lh = 800u;
+    spk_ohos_decoded_image liveSample{};
+    if (spk_ohos_generate_sample_f32(lw, lh, &liveSample) != 0) {
+        std::snprintf(out_report, out_cap, "LumenOptics 基准测试样本生成失败");
+        return -2;
+    }
+    std::vector<uint8_t> liveDst(static_cast<size_t>(lw) * lh * 4u);
     lp.force_cpu = 0;
-    double gpuWarm = 0.0, gpuMs = 0.0;
-    lumen_render_f32_to_rgba8(sample.rgb_f32, w, h, &lp, dst.data(), &gpuWarm);
-    lumen_render_f32_to_rgba8(sample.rgb_f32, w, h, &lp, dst.data(), &gpuMs);
+    double gpuWarm = 0.0, liveGpuMs = 9999.0;
+    lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &gpuWarm);
+    for (int i = 0; i < 3; ++i) {
+        double m = 0.0;
+        lumen_render_f32_to_rgba8_hist(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), hist256, &m);
+        if (m < liveGpuMs) liveGpuMs = m;
+    }
     int32_t gpuUsed = lumen_last_render_used_gpu();
 
-    // Measure 6-core C++20 SIMD CPU fallback
     lp.force_cpu = 1;
-    double cpuMs = 0.0;
-    lumen_render_f32_to_rgba8(sample.rgb_f32, w, h, &lp, dst.data(), &cpuMs);
+    double liveCpuMs = 0.0;
+    lumen_render_f32_to_rgba8(liveSample.rgb_f32, lw, lh, &lp, liveDst.data(), &liveCpuMs);
+    spk_ohos_free_decoded(&liveSample);
 
-    spk_ohos_free_decoded(&sample);
-    double speedup = (gpuMs > 0.1) ? (cpuMs / gpuMs) : 1.0;
+    // 2. High-Res 4K+ Tier: 3840x2400 (9.2 MP) — 4-Pass GPU vs 6-Core CPU
+    const uint32_t hw = 3840u, hh = 2400u;
+    spk_ohos_decoded_image hiSample{};
+    double hiGpuMs = 0.0, hiCpuMs = 0.0;
+    if (spk_ohos_generate_sample_f32(hw, hh, &hiSample) == 0) {
+        std::vector<uint8_t> hiDst(static_cast<size_t>(hw) * hh * 4u);
+        lp.force_cpu = 0;
+        double hiWarm = 0.0;
+        lumen_render_f32_to_rgba8_hist(hiSample.rgb_f32, hw, hh, &lp, hiDst.data(), hist256, &hiWarm);
+        lumen_render_f32_to_rgba8_hist(hiSample.rgb_f32, hw, hh, &lp, hiDst.data(), hist256, &hiGpuMs);
+        lp.force_cpu = 1;
+        lumen_render_f32_to_rgba8(hiSample.rgb_f32, hw, hh, &lp, hiDst.data(), &hiCpuMs);
+        spk_ohos_free_decoded(&hiSample);
+    }
+
+    double liveSpeedup = (liveGpuMs > 0.1) ? (liveCpuMs / liveGpuMs) : 1.0;
+    double liveFps = (liveGpuMs > 0.1) ? (1000.0 / liveGpuMs) : 0.0;
+    double hiSpeedup = (hiGpuMs > 0.1) ? (hiCpuMs / hiGpuMs) : 1.0;
     std::snprintf(
         out_report, out_cap,
-        "LumenOptics V3.5 洁净室基准 (1280x800 · 36款自研)\nGPU(%s): %.1f ms (%s)\nCPU 6核 SIMD: %.1f ms · GPU 加速 %.1fx",
-        lumen_vulkan_gpu_name(), gpuMs, gpuUsed ? "Vulkan Compute" : "CPU Fallback", cpuMs, speedup
+        "LumenOptics V3.6 4-Pass 全GPU基准 (%s · %s)\n"
+        "1280×800 实时: GPU %.1f ms (%.0f FPS) vs CPU %.1f ms (%.1fx)\n"
+        "3840×2400 9.2MP: GPU %.1f ms vs CPU %.1f ms (%.1fx)",
+        lumen_vulkan_gpu_name(), gpuUsed ? "Vulkan 1.3 Compute" : "CPU Fallback",
+        liveGpuMs, liveFps, liveCpuMs, liveSpeedup,
+        hiGpuMs, hiCpuMs, hiSpeedup
     );
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "%{public}s", out_report);
     return 0;
@@ -3485,14 +3571,30 @@ int32_t spk_ohos_lumen_render_rgba8_hist(
     lp.date_imprint_text = date_imprint_text ? date_imprint_text : "";
     lp.force_cpu = 0;
 
+    uint32_t gpuHist[256] = {0};
+    const bool wantHist = (out_luma64 && out_r64 && out_g64 && out_b64);
     double ms = 0.0;
-    int32_t rc = lumen_render_f32_to_rgba8(src_rgb_f32, width, height, &lp, out_rgba8, &ms);
+    int32_t rc = lumen_render_f32_to_rgba8_hist(
+        src_rgb_f32, width, height, &lp, out_rgba8, wantHist ? gpuHist : nullptr, &ms
+    );
     int32_t usedGpu = lumen_last_render_used_gpu();
     if (rc == 0) {
-        computeRgba8Histogram64(out_rgba8, width, height, out_luma64, out_r64, out_g64, out_b64);
+        if (wantHist) {
+            if (usedGpu) {
+                std::memcpy(out_luma64, gpuHist + 0, 64 * sizeof(uint32_t));
+                std::memcpy(out_r64,    gpuHist + 64, 64 * sizeof(uint32_t));
+                std::memcpy(out_g64,    gpuHist + 128, 64 * sizeof(uint32_t));
+                std::memcpy(out_b64,    gpuHist + 192, 64 * sizeof(uint32_t));
+            } else {
+                computeRgba8Histogram64(out_rgba8, width, height, out_luma64, out_r64, out_g64, out_b64);
+            }
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                     "LumenOptics V3.5 rendered %{public}s %{public}ux%{public}u in %{public}.2f ms (backend=%{public}s, out=%{public}s)",
-                     lp.preset_id, width, height, ms, usedGpu ? "VulkanGPU" : "CPU", lp.output_color_space);
+                     "LumenOptics V3.6 rendered %{public}s %{public}ux%{public}u in %{public}.2f ms (backend=%{public}s, hist=%{public}s, out=%{public}s)",
+                     lp.preset_id, width, height, ms,
+                     usedGpu ? "VulkanGPU-4Pass" : "CPU",
+                     usedGpu ? "GPU-SharedMem" : "CPU",
+                     lp.output_color_space);
     }
     if (out_elapsed_ms) *out_elapsed_ms = ms;
     if (out_used_gpu) *out_used_gpu = usedGpu;

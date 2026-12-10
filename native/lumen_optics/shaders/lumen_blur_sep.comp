@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf {
+    vec4 inRgba[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    vec4 outRgba[];
+};
+
+layout(push_constant) uniform BlurPush {
+    uint gw;
+    uint gh;
+    int radius;
+    uint axis; // 0 = horizontal, 1 = vertical
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.gw || y >= pc.gh) return;
+
+    uint oi = y * pc.gw + x;
+    int r = pc.radius;
+    if (r <= 0) {
+        outRgba[oi] = inRgba[oi];
+        return;
+    }
+
+    int stride = (r > 6) ? 2 : 1;
+    vec3 acc = vec3(0.0);
+    float wSum = 0.0;
+    float invR = 1.0 / float(r + 1);
+
+    if (pc.axis == 0u) {
+        int maxX = int(pc.gw) - 1;
+        uint rowBase = y * pc.gw;
+        for (int k = -r; k <= r; k += stride) {
+            int sx = clamp(int(x) + k, 0, maxX);
+            float w = 1.0 - abs(float(k)) * invR;
+            w = w * w + 0.15;
+            acc += inRgba[rowBase + uint(sx)].xyz * w;
+            wSum += w;
+        }
+    } else {
+        int maxY = int(pc.gh) - 1;
+        for (int k = -r; k <= r; k += stride) {
+            int sy = clamp(int(y) + k, 0, maxY);
+            float w = 1.0 - abs(float(k)) * invR;
+            w = w * w + 0.15;
+            acc += inRgba[uint(sy) * pc.gw + x].xyz * w;
+            wSum += w;
+        }
+    }
+
+    outRgba[oi] = vec4(acc / max(wSum, 1e-5), 0.0);
+}
