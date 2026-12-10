@@ -100,6 +100,9 @@ else()
     message(WARNING "SpektraLab Harmony: LibRaw 0.22.2 not found at ${SPEKTRALAB_DEPS_DIR}/LibRaw-0.22.2; run scripts/setup_libraw.ps1")
 endif()
 
+# 4.5. V3.0 Clean-Room Self-Developed Optical Engine (liblumen_optics.so — zero upstream SpektraLab deps)
+add_subdirectory("${REPO_ROOT}/native/lumen_optics" "${CMAKE_CURRENT_BINARY_DIR}/lumen_optics")
+
 # 5. HarmonyOS thin native I/O, RAW decoder & Display P3 color manager helper (libspk_ohos_io.so)
 add_library(spk_ohos_io SHARED
     "${CMAKE_CURRENT_SOURCE_DIR}/src/spk_ohos_io.cpp"
@@ -114,11 +117,13 @@ target_include_directories(spk_ohos_io
     PRIVATE
         "${UPSTREAM_ENGINE}/include"
         "${UPSTREAM_ENGINE}/third_party/stb"
+        "${REPO_ROOT}/native/lumen_optics/include"
         "${CMAKE_SYSROOT}/usr/include"
 )
 target_link_libraries(spk_ohos_io
     PRIVATE
         spektralab_engine
+        lumen_optics
         ${SPK_OHOS_LIBRAW_TARGET}
         image_source
         pixelmap

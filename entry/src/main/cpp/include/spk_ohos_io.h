@@ -335,6 +335,79 @@ void spk_ohos_apply_local_exposure_f32(
     uint32_t brush_count
 );
 
+/* V3.0 Clean-Room LumenOptics Engine Bridge (zero upstream SpektraLab dependency) */
+void spk_ohos_lumen_version(char* out_buf, uint32_t out_cap);
+int32_t spk_ohos_lumen_list_presets(char* out_tsv, uint32_t out_cap);
+
+int32_t spk_ohos_lumen_render_rgba8_hist(
+    const float* src_rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const char* preset_id,
+    const char* input_cs,
+    const char* output_cs,
+    int32_t input_is_linear,
+    float exposure_ev,
+    float gamma,
+    float halation_amount,
+    int32_t halation_active,
+    float diffusion_amount,
+    int32_t diffusion_active,
+    float grain_amount,
+    int32_t grain_active,
+    float film_format_mm,
+    float y_filter_shift,
+    float m_filter_shift,
+    float print_exposure,
+    const char* camera_filter,
+    uint8_t* out_rgba8,
+    uint32_t* out_luma64,
+    uint32_t* out_r64,
+    uint32_t* out_g64,
+    uint32_t* out_b64,
+    double* out_elapsed_ms
+);
+
+int32_t spk_ohos_lumen_render_thumb_rgba8(
+    const uint8_t* src_rgba8,
+    uint32_t src_w,
+    uint32_t src_h,
+    const char* preset_id,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint8_t* out_rgba8
+);
+
+int32_t spk_ohos_lumen_export_path(
+    const float* src_rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const char* preset_id,
+    const char* input_cs,
+    const char* output_cs,
+    int32_t input_is_linear,
+    float exposure_ev,
+    float gamma,
+    float halation_amount,
+    int32_t halation_active,
+    float diffusion_amount,
+    int32_t diffusion_active,
+    float grain_amount,
+    int32_t grain_active,
+    float film_format_mm,
+    float y_filter_shift,
+    float m_filter_shift,
+    float print_exposure,
+    const char* camera_filter,
+    const char* out_path,
+    const char* mime_type,
+    uint8_t quality,
+    const char* software_tag,
+    double* out_elapsed_ms,
+    char* err_buf,
+    uint32_t err_cap
+);
+
 /* Run end-to-end self-test of upstream SpektraLab engine on this device's Vulkan GPU.
  * Writes human-readable JSON report into out_json. Returns 0 on pass, <0 on failure. */
 int32_t spk_ohos_engine_smoke_test(

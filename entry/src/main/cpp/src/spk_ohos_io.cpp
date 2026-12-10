@@ -1,5 +1,6 @@
 #include "spk_ohos_io.h"
 #include "spektralab/spk_engine.h"
+#include "lumen_optics.h"
 
 #include <algorithm>
 #include <atomic>
@@ -3301,6 +3302,258 @@ void spk_ohos_apply_local_exposure_f32(
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
                  "Pre-emulsion local exposure applied %{public}ux%{public}u (sky=%{public}.2fEV subj=%{public}.2fEV brushes=%{public}u linear=%{public}d)",
                  width, height, sky_ev, subject_ev, n_brush, input_is_linear);
+}
+
+void spk_ohos_lumen_version(char* out_buf, uint32_t out_cap) {
+    if (!out_buf || out_cap == 0) return;
+    std::snprintf(out_buf, out_cap, "%s", lumen_version());
+}
+
+int32_t spk_ohos_lumen_list_presets(char* out_tsv, uint32_t out_cap) {
+    if (!out_tsv || out_cap == 0) return -1;
+    out_tsv[0] = '\0';
+    const uint32_t n = lumen_preset_count();
+    std::string acc;
+    acc.reserve(2048);
+    for (uint32_t i = 0; i < n; ++i) {
+        LumenPresetInfo info{};
+        if (lumen_get_preset_info(i, &info) == 0) {
+            char line[256];
+            std::snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\t%u\t%d\n",
+                          info.id ? info.id : "",
+                          info.name ? info.name : "",
+                          info.category ? info.category : "",
+                          info.iso_label ? info.iso_label : "",
+                          info.accent_rgb,
+                          info.is_original);
+            acc += line;
+        }
+    }
+    if (acc.size() + 1 > out_cap) {
+        std::memcpy(out_tsv, acc.data(), out_cap - 1);
+        out_tsv[out_cap - 1] = '\0';
+    } else {
+        std::memcpy(out_tsv, acc.data(), acc.size() + 1);
+    }
+    return static_cast<int32_t>(n);
+}
+
+static void computeRgba8Histogram64(
+    const uint8_t* rgba8,
+    uint32_t width,
+    uint32_t height,
+    uint32_t* out_luma64,
+    uint32_t* out_r64,
+    uint32_t* out_g64,
+    uint32_t* out_b64
+) {
+    if (!rgba8 || !out_luma64 || !out_r64 || !out_g64 || !out_b64) return;
+    std::memset(out_luma64, 0, 64 * sizeof(uint32_t));
+    std::memset(out_r64, 0, 64 * sizeof(uint32_t));
+    std::memset(out_g64, 0, 64 * sizeof(uint32_t));
+    std::memset(out_b64, 0, 64 * sizeof(uint32_t));
+
+    const uint32_t step = (width * height > 250000u) ? 2u : 1u;
+    uint32_t maxL = 1, maxR = 1, maxG = 1, maxB = 1;
+    for (uint32_t y = 0; y < height; y += step) {
+        const uint8_t* row = rgba8 + static_cast<size_t>(y) * width * 4u;
+        for (uint32_t x = 0; x < width; x += step) {
+            uint32_t r = row[x * 4u + 0u];
+            uint32_t g = row[x * 4u + 1u];
+            uint32_t b = row[x * 4u + 2u];
+            uint32_t l = (77u * r + 150u * g + 29u * b) >> 8;
+            uint32_t br = r >> 2, bg = g >> 2, bb = b >> 2, bl = l >> 2;
+            maxR = std::max(maxR, ++out_r64[br]);
+            maxG = std::max(maxG, ++out_g64[bg]);
+            maxB = std::max(maxB, ++out_b64[bb]);
+            maxL = std::max(maxL, ++out_luma64[bl]);
+        }
+    }
+    for (int i = 0; i < 64; ++i) {
+        out_luma64[i] = (out_luma64[i] * 1000u) / maxL;
+        out_r64[i] = (out_r64[i] * 1000u) / maxR;
+        out_g64[i] = (out_g64[i] * 1000u) / maxG;
+        out_b64[i] = (out_b64[i] * 1000u) / maxB;
+    }
+}
+
+int32_t spk_ohos_lumen_render_rgba8_hist(
+    const float* src_rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const char* preset_id,
+    const char* input_cs,
+    const char* output_cs,
+    int32_t input_is_linear,
+    float exposure_ev,
+    float gamma,
+    float halation_amount,
+    int32_t halation_active,
+    float diffusion_amount,
+    int32_t diffusion_active,
+    float grain_amount,
+    int32_t grain_active,
+    float film_format_mm,
+    float y_filter_shift,
+    float m_filter_shift,
+    float print_exposure,
+    const char* camera_filter,
+    uint8_t* out_rgba8,
+    uint32_t* out_luma64,
+    uint32_t* out_r64,
+    uint32_t* out_g64,
+    uint32_t* out_b64,
+    double* out_elapsed_ms
+) {
+    LumenRenderParams lp{};
+    lp.preset_id = preset_id ? preset_id : "celadon_mist";
+    lp.input_color_space = input_cs ? input_cs : "sRGB";
+    lp.output_color_space = output_cs ? output_cs : "Display P3";
+    lp.input_is_linear = input_is_linear;
+    lp.exposure_ev = exposure_ev;
+    lp.gamma = gamma;
+    lp.halation_amount = halation_amount;
+    lp.halation_active = halation_active;
+    lp.diffusion_amount = diffusion_amount;
+    lp.diffusion_active = diffusion_active;
+    lp.grain_amount = grain_amount;
+    lp.grain_active = grain_active;
+    lp.film_format_mm = film_format_mm;
+    lp.y_filter_shift = y_filter_shift;
+    lp.m_filter_shift = m_filter_shift;
+    lp.print_exposure = print_exposure;
+    lp.camera_filter = camera_filter ? camera_filter : "";
+    lp.grain_seed = 2026081u;
+
+    double ms = 0.0;
+    int32_t rc = lumen_render_f32_to_rgba8(src_rgb_f32, width, height, &lp, out_rgba8, &ms);
+    if (rc == 0) {
+        computeRgba8Histogram64(out_rgba8, width, height, out_luma64, out_r64, out_g64, out_b64);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "LumenOptics V3 rendered %{public}s %{public}ux%{public}u in %{public}.2f ms (out=%{public}s)",
+                     lp.preset_id, width, height, ms, lp.output_color_space);
+    }
+    if (out_elapsed_ms) *out_elapsed_ms = ms;
+    return rc;
+}
+
+int32_t spk_ohos_lumen_render_thumb_rgba8(
+    const uint8_t* src_rgba8,
+    uint32_t src_w,
+    uint32_t src_h,
+    const char* preset_id,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint8_t* out_rgba8
+) {
+    if (!src_rgba8 || !out_rgba8 || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) return -1;
+    std::vector<float> f32(static_cast<size_t>(dst_w) * dst_h * 3u);
+    const float sxScale = static_cast<float>(src_w) / static_cast<float>(dst_w);
+    const float syScale = static_cast<float>(src_h) / static_cast<float>(dst_h);
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        uint32_t sy = std::min(src_h - 1u, static_cast<uint32_t>(y * syScale));
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            uint32_t sx = std::min(src_w - 1u, static_cast<uint32_t>(x * sxScale));
+            const uint8_t* sp = src_rgba8 + (static_cast<size_t>(sy) * src_w + sx) * 4u;
+            float* dp = f32.data() + (static_cast<size_t>(y) * dst_w + x) * 3u;
+            dp[0] = sp[0] * (1.0f / 255.0f);
+            dp[1] = sp[1] * (1.0f / 255.0f);
+            dp[2] = sp[2] * (1.0f / 255.0f);
+        }
+    }
+    LumenRenderParams lp{};
+    lp.preset_id = preset_id ? preset_id : "celadon_mist";
+    lp.input_color_space = "Display P3";
+    lp.output_color_space = "Display P3";
+    lp.input_is_linear = 0;
+    lp.exposure_ev = 0.0f;
+    lp.gamma = 1.0f;
+    lp.halation_amount = 1.0f;
+    lp.halation_active = 1;
+    lp.diffusion_amount = 0.0f;
+    lp.diffusion_active = 0;
+    lp.grain_amount = 0.5f;
+    lp.grain_active = 1;
+    lp.film_format_mm = 36.0f;
+    lp.print_exposure = 1.0f;
+    lp.camera_filter = "";
+    lp.grain_seed = 42u;
+    return lumen_render_f32_to_rgba8(f32.data(), dst_w, dst_h, &lp, out_rgba8, nullptr);
+}
+
+int32_t spk_ohos_lumen_export_path(
+    const float* src_rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    const char* preset_id,
+    const char* input_cs,
+    const char* output_cs,
+    int32_t input_is_linear,
+    float exposure_ev,
+    float gamma,
+    float halation_amount,
+    int32_t halation_active,
+    float diffusion_amount,
+    int32_t diffusion_active,
+    float grain_amount,
+    int32_t grain_active,
+    float film_format_mm,
+    float y_filter_shift,
+    float m_filter_shift,
+    float print_exposure,
+    const char* camera_filter,
+    const char* out_path,
+    const char* mime_type,
+    uint8_t quality,
+    const char* software_tag,
+    double* out_elapsed_ms,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (!src_rgb_f32 || !out_path || width == 0 || height == 0) {
+        if (err_buf && err_cap > 0) std::snprintf(err_buf, err_cap, "Invalid Lumen export args");
+        return -1;
+    }
+    LumenRenderParams lp{};
+    lp.preset_id = preset_id ? preset_id : "celadon_mist";
+    lp.input_color_space = input_cs ? input_cs : "sRGB";
+    lp.output_color_space = output_cs ? output_cs : "Display P3";
+    lp.input_is_linear = input_is_linear;
+    lp.exposure_ev = exposure_ev;
+    lp.gamma = gamma;
+    lp.halation_amount = halation_amount;
+    lp.halation_active = halation_active;
+    lp.diffusion_amount = diffusion_amount;
+    lp.diffusion_active = diffusion_active;
+    lp.grain_amount = grain_amount;
+    lp.grain_active = grain_active;
+    lp.film_format_mm = film_format_mm;
+    lp.y_filter_shift = y_filter_shift;
+    lp.m_filter_shift = m_filter_shift;
+    lp.print_exposure = print_exposure;
+    lp.camera_filter = camera_filter ? camera_filter : "";
+    lp.grain_seed = 2026081u;
+
+    std::vector<uint16_t> rgba16(static_cast<size_t>(width) * height * 4u);
+    double ms = 0.0;
+    int32_t rc = lumen_render_f32_to_rgba16(src_rgb_f32, width, height, &lp, rgba16.data(), &ms);
+    if (out_elapsed_ms) *out_elapsed_ms = ms;
+    if (rc != 0) {
+        if (err_buf && err_cap > 0) std::snprintf(err_buf, err_cap, "LumenOptics 16-bit render failed");
+        return rc;
+    }
+    if (mime_type && std::strcmp(mime_type, "image/tiff") == 0) {
+        return spk_ohos_pack_rgba16_to_tiff_path(
+            rgba16.data(), width, height, width, out_path,
+            software_tag ? software_tag : "SpektraLab LumenOptics V3",
+            lp.output_color_space, err_buf, err_cap
+        );
+    }
+    return spk_ohos_pack_rgba16_to_path(
+        rgba16.data(), width, height, width, out_path,
+        mime_type ? mime_type : "image/jpeg", quality,
+        lp.output_color_space, err_buf, err_cap
+    );
 }
 
 int32_t spk_ohos_engine_smoke_test(

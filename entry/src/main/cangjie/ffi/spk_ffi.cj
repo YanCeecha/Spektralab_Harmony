@@ -315,6 +315,74 @@ foreign {
         brushData: CPointer<Float32>,
         brushCount: UInt32
     ): Unit
+    func spk_ohos_lumen_version(outBuf: CPointer<UInt8>, outCap: UInt32): Unit
+    func spk_ohos_lumen_list_presets(outTsv: CPointer<UInt8>, outCap: UInt32): Int32
+    func spk_ohos_lumen_render_rgba8_hist(
+        srcRgbF32: CPointer<Float32>,
+        width: UInt32,
+        height: UInt32,
+        presetId: CString,
+        inputCs: CString,
+        outputCs: CString,
+        inputIsLinear: Int32,
+        exposureEv: Float32,
+        gamma: Float32,
+        halationAmount: Float32,
+        halationActive: Int32,
+        diffusionAmount: Float32,
+        diffusionActive: Int32,
+        grainAmount: Float32,
+        grainActive: Int32,
+        filmFormatMm: Float32,
+        yFilterShift: Float32,
+        mFilterShift: Float32,
+        printExposure: Float32,
+        cameraFilter: CString,
+        outRgba8: CPointer<UInt8>,
+        outLuma64: CPointer<UInt32>,
+        outR64: CPointer<UInt32>,
+        outG64: CPointer<UInt32>,
+        outB64: CPointer<UInt32>,
+        outElapsedMs: CPointer<Float64>
+    ): Int32
+    func spk_ohos_lumen_render_thumb_rgba8(
+        srcRgba8: CPointer<UInt8>,
+        srcW: UInt32,
+        srcH: UInt32,
+        presetId: CString,
+        dstW: UInt32,
+        dstH: UInt32,
+        outRgba8: CPointer<UInt8>
+    ): Int32
+    func spk_ohos_lumen_export_path(
+        srcRgbF32: CPointer<Float32>,
+        width: UInt32,
+        height: UInt32,
+        presetId: CString,
+        inputCs: CString,
+        outputCs: CString,
+        inputIsLinear: Int32,
+        exposureEv: Float32,
+        gamma: Float32,
+        halationAmount: Float32,
+        halationActive: Int32,
+        diffusionAmount: Float32,
+        diffusionActive: Int32,
+        grainAmount: Float32,
+        grainActive: Int32,
+        filmFormatMm: Float32,
+        yFilterShift: Float32,
+        mFilterShift: Float32,
+        printExposure: Float32,
+        cameraFilter: CString,
+        outPath: CString,
+        mimeType: CString,
+        quality: UInt8,
+        softwareTag: CString,
+        outElapsedMs: CPointer<Float64>,
+        errBuf: CPointer<UInt8>,
+        errCap: UInt32
+    ): Int32
     func spk_ohos_engine_smoke_test(
         resourcesDir: CString,
         outJson: CPointer<UInt8>,
@@ -844,6 +912,67 @@ public func composeContactSheetJpeg(
     return (true, "OK")
 }
 
+public func getLumenVersion(): String {
+    let buf = Array<UInt8>(192, repeat: 0)
+    unsafe {
+        let hdl = acquireArrayRawData(buf)
+        try {
+            spk_ohos_lumen_version(hdl.pointer, UInt32(buf.size))
+        } finally {
+            releaseArrayRawData(hdl)
+        }
+    }
+    return cBufToString(buf)
+}
+
+public func listLumenPresetsTsv(): String {
+    let buf = Array<UInt8>(4096, repeat: 0)
+    let count: Int32 = unsafe {
+        let hdl = acquireArrayRawData(buf)
+        try {
+            spk_ohos_lumen_list_presets(hdl.pointer, UInt32(buf.size))
+        } finally {
+            releaseArrayRawData(hdl)
+        }
+    }
+    if (count <= 0) {
+        return ""
+    }
+    return cBufToString(buf)
+}
+
+public func renderLumenThumbRgba8(
+    srcRgba: Array<UInt8>,
+    srcW: UInt32,
+    srcH: UInt32,
+    presetId: String,
+    dstW: UInt32,
+    dstH: UInt32
+): Array<UInt8> {
+    if (srcRgba.size == 0 || srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) {
+        return Array<UInt8>()
+    }
+    let outBuf = Array<UInt8>(Int64(dstW) * Int64(dstH) * 4, repeat: 0)
+    let rc: Int32 = unsafe {
+        let cPreset = LibC.mallocCString(presetId)
+        let srcHdl = acquireArrayRawData(srcRgba)
+        let dstHdl = acquireArrayRawData(outBuf)
+        try {
+            spk_ohos_lumen_render_thumb_rgba8(
+                srcHdl.pointer, srcW, srcH, cPreset, dstW, dstH, dstHdl.pointer
+            )
+        } finally {
+            releaseArrayRawData(dstHdl)
+            releaseArrayRawData(srcHdl)
+            LibC.free(cPreset)
+        }
+    }
+    if (rc != 0) {
+        return Array<UInt8>()
+    }
+    return outBuf
+}
+
 public func runEngineSmokeTest(resourcesDir: String): String {
     let outBuf = Array<UInt8>(2048, repeat: 0)
     unsafe {
@@ -1340,6 +1469,208 @@ public class NativeEngineHost {
         currentWidth = w
         currentHeight = h
         return (true, openMsg)
+    }
+
+    // V3.0 Clean-Room LumenOptics live renderer (uses cached float32 source directly — zero upstream deps!)
+    public func renderLumenV3(
+        presetId: String,
+        outputColorSpace: String,
+        exposureEv: Float32,
+        gamma: Float32,
+        halationAmount: Float32,
+        halationActive: Bool,
+        diffusionAmount: Float32,
+        diffusionActive: Bool,
+        grainAmount: Float32,
+        grainActive: Bool,
+        filmFormatMm: Float32,
+        yFilterShift: Float32,
+        mFilterShift: Float32,
+        printExposure: Float32,
+        cameraFilter: String,
+        skyEv: Float32,
+        skyHorizon: Float32,
+        subjectEv: Float32,
+        brushFloats: Array<Float32>,
+        brushCount: UInt32
+    ): (Bool, String, Option<RenderedFrame>) {
+        if (!hasCachedDecoded || cachedDecoded.rgbF32.isNull() || cachedDecoded.width == 0 || cachedDecoded.height == 0) {
+            return (false, "当前无可用底片源", None)
+        }
+        let w = cachedDecoded.width
+        let h = cachedDecoded.height
+        let detectedCs = fixedBytesToString32(cachedDecoded.inputColorSpace)
+        let inputCs = if (detectedCs.isEmpty()) { "sRGB" } else { detectedCs }
+        let rgba8 = Array<UInt8>(Int64(w) * Int64(h) * 4, repeat: 0)
+        let histL = Array<UInt32>(64, repeat: 0)
+        let histR = Array<UInt32>(64, repeat: 0)
+        let histG = Array<UInt32>(64, repeat: 0)
+        let histB = Array<UInt32>(64, repeat: 0)
+        var elapsedMs: Float64 = 0.0
+
+        let hasLocalExp = (skyEv < -0.005 || skyEv > 0.005) || (subjectEv < -0.005 || subjectEv > 0.005) || (brushCount > 0)
+        var rc: Int32 = -1
+
+        if (hasLocalExp) {
+            let modBuf = Array<Float32>(Int64(w) * Int64(h) * 3, repeat: 0.0)
+            let safeCount = if (brushFloats.size >= Int64(brushCount) * 4) { brushCount } else { UInt32(brushFloats.size / 4) }
+            unsafe {
+                let modHdl = acquireArrayRawData(modBuf)
+                try {
+                    if (safeCount > 0 && brushFloats.size > 0) {
+                        let bHdl = acquireArrayRawData(brushFloats)
+                        try {
+                            spk_ohos_apply_local_exposure_f32(
+                                cachedDecoded.rgbF32, modHdl.pointer, w, h, cachedDecoded.inputIsLinear,
+                                skyEv, skyHorizon, subjectEv, 0.5, 0.5, bHdl.pointer, safeCount
+                            )
+                        } finally {
+                            releaseArrayRawData(bHdl)
+                        }
+                    } else {
+                        spk_ohos_apply_local_exposure_f32(
+                            cachedDecoded.rgbF32, modHdl.pointer, w, h, cachedDecoded.inputIsLinear,
+                            skyEv, skyHorizon, subjectEv, 0.5, 0.5, CPointer<Float32>(), 0
+                        )
+                    }
+                    let cPreset = LibC.mallocCString(presetId)
+                    let cInCs = LibC.mallocCString(inputCs)
+                    let cOutCs = LibC.mallocCString(outputColorSpace)
+                    let cFilt = LibC.mallocCString(cameraFilter)
+                    let dstHdl = acquireArrayRawData(rgba8)
+                    let hlHdl = acquireArrayRawData(histL)
+                    let hrHdl = acquireArrayRawData(histR)
+                    let hgHdl = acquireArrayRawData(histG)
+                    let hbHdl = acquireArrayRawData(histB)
+                    try {
+                        rc = spk_ohos_lumen_render_rgba8_hist(
+                            modHdl.pointer, w, h, cPreset, cInCs, cOutCs, cachedDecoded.inputIsLinear,
+                            exposureEv, gamma, halationAmount, if (halationActive) { 1 } else { 0 },
+                            diffusionAmount, if (diffusionActive) { 1 } else { 0 },
+                            grainAmount, if (grainActive) { 1 } else { 0 },
+                            filmFormatMm, yFilterShift, mFilterShift, printExposure, cFilt,
+                            dstHdl.pointer, hlHdl.pointer, hrHdl.pointer, hgHdl.pointer, hbHdl.pointer,
+                            inout elapsedMs
+                        )
+                    } finally {
+                        releaseArrayRawData(hbHdl)
+                        releaseArrayRawData(hgHdl)
+                        releaseArrayRawData(hrHdl)
+                        releaseArrayRawData(hlHdl)
+                        releaseArrayRawData(dstHdl)
+                        LibC.free(cFilt)
+                        LibC.free(cOutCs)
+                        LibC.free(cInCs)
+                        LibC.free(cPreset)
+                    }
+                } finally {
+                    releaseArrayRawData(modHdl)
+                }
+            }
+        } else {
+            unsafe {
+                let cPreset = LibC.mallocCString(presetId)
+                let cInCs = LibC.mallocCString(inputCs)
+                let cOutCs = LibC.mallocCString(outputColorSpace)
+                let cFilt = LibC.mallocCString(cameraFilter)
+                let dstHdl = acquireArrayRawData(rgba8)
+                let hlHdl = acquireArrayRawData(histL)
+                let hrHdl = acquireArrayRawData(histR)
+                let hgHdl = acquireArrayRawData(histG)
+                let hbHdl = acquireArrayRawData(histB)
+                try {
+                    rc = spk_ohos_lumen_render_rgba8_hist(
+                        cachedDecoded.rgbF32, w, h, cPreset, cInCs, cOutCs, cachedDecoded.inputIsLinear,
+                        exposureEv, gamma, halationAmount, if (halationActive) { 1 } else { 0 },
+                        diffusionAmount, if (diffusionActive) { 1 } else { 0 },
+                        grainAmount, if (grainActive) { 1 } else { 0 },
+                        filmFormatMm, yFilterShift, mFilterShift, printExposure, cFilt,
+                        dstHdl.pointer, hlHdl.pointer, hrHdl.pointer, hgHdl.pointer, hbHdl.pointer,
+                        inout elapsedMs
+                    )
+                } finally {
+                    releaseArrayRawData(hbHdl)
+                    releaseArrayRawData(hgHdl)
+                    releaseArrayRawData(hrHdl)
+                    releaseArrayRawData(hlHdl)
+                    releaseArrayRawData(dstHdl)
+                    LibC.free(cFilt)
+                    LibC.free(cOutCs)
+                    LibC.free(cInCs)
+                    LibC.free(cPreset)
+                }
+            }
+        }
+
+        if (rc != 0) {
+            return (false, "LumenOptics V3 渲染失败 (${rc})", None)
+        }
+        return (true, "OK", Some(RenderedFrame(rgba8, w, h, elapsedMs, false, outputColorSpace, histL, histR, histG, histB)))
+    }
+
+    public func exportLumenV3ToPath(
+        presetId: String,
+        outputColorSpace: String,
+        exposureEv: Float32,
+        gamma: Float32,
+        halationAmount: Float32,
+        halationActive: Bool,
+        diffusionAmount: Float32,
+        diffusionActive: Bool,
+        grainAmount: Float32,
+        grainActive: Bool,
+        filmFormatMm: Float32,
+        yFilterShift: Float32,
+        mFilterShift: Float32,
+        printExposure: Float32,
+        cameraFilter: String,
+        outPath: String,
+        mimeType: String,
+        quality: UInt8,
+        softwareTag: String
+    ): (Bool, String, UInt32, UInt32, Float64) {
+        if (!hasCachedDecoded || cachedDecoded.rgbF32.isNull() || cachedDecoded.width == 0 || cachedDecoded.height == 0) {
+            return (false, "当前无可用底片源", 0, 0, 0.0)
+        }
+        let w = cachedDecoded.width
+        let h = cachedDecoded.height
+        let detectedCs = fixedBytesToString32(cachedDecoded.inputColorSpace)
+        let inputCs = if (detectedCs.isEmpty()) { "sRGB" } else { detectedCs }
+        var elapsedMs: Float64 = 0.0
+        let errBuf = Array<UInt8>(256, repeat: 0)
+        let rc: Int32 = unsafe {
+            let cPreset = LibC.mallocCString(presetId)
+            let cInCs = LibC.mallocCString(inputCs)
+            let cOutCs = LibC.mallocCString(outputColorSpace)
+            let cFilt = LibC.mallocCString(cameraFilter)
+            let cPath = LibC.mallocCString(outPath)
+            let cMime = LibC.mallocCString(mimeType)
+            let cSw = LibC.mallocCString(softwareTag)
+            let errHdl = acquireArrayRawData(errBuf)
+            try {
+                spk_ohos_lumen_export_path(
+                    cachedDecoded.rgbF32, w, h, cPreset, cInCs, cOutCs, cachedDecoded.inputIsLinear,
+                    exposureEv, gamma, halationAmount, if (halationActive) { 1 } else { 0 },
+                    diffusionAmount, if (diffusionActive) { 1 } else { 0 },
+                    grainAmount, if (grainActive) { 1 } else { 0 },
+                    filmFormatMm, yFilterShift, mFilterShift, printExposure, cFilt,
+                    cPath, cMime, quality, cSw, inout elapsedMs, errHdl.pointer, UInt32(errBuf.size)
+                )
+            } finally {
+                releaseArrayRawData(errHdl)
+                LibC.free(cSw)
+                LibC.free(cMime)
+                LibC.free(cPath)
+                LibC.free(cFilt)
+                LibC.free(cOutCs)
+                LibC.free(cInCs)
+                LibC.free(cPreset)
+            }
+        }
+        if (rc != 0) {
+            return (false, cBufToString(errBuf), w, h, elapsedMs)
+        }
+        return (true, "LumenOptics V3 Exported ${w}x${h}", w, h, elapsedMs)
     }
 
     public func setParams(paramsDeltaJson: String): (Bool, String) {

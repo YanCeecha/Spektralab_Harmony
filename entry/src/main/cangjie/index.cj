@@ -26,6 +26,8 @@ import ohos_app_cangjie_entry.core.FormatOption
 import ohos_app_cangjie_entry.core.HardwareLightMeter
 import ohos_app_cangjie_entry.core.HistoryStack
 import ohos_app_cangjie_entry.core.LightMeterReading
+import ohos_app_cangjie_entry.core.LumenCatalog
+import ohos_app_cangjie_entry.core.LumenPresetOption
 import ohos_app_cangjie_entry.core.MediaBridge
 import ohos_app_cangjie_entry.core.PhotoRollItem
 import ohos_app_cangjie_entry.core.PrintOption
@@ -41,7 +43,9 @@ import ohos_app_cangjie_entry.ffi.composeContactSheetJpeg
 import ohos_app_cangjie_entry.ffi.composeGalleryFrameJpeg
 import ohos_app_cangjie_entry.ffi.decodePathToRgba8
 import ohos_app_cangjie_entry.ffi.getLibRawVersion
+import ohos_app_cangjie_entry.ffi.getLumenVersion
 import ohos_app_cangjie_entry.ffi.renderFilmThumbRgba8
+import ohos_app_cangjie_entry.ffi.renderLumenThumbRgba8
 import ohos_app_cangjie_entry.ffi.triggerHapticTick
 
 @Entry
@@ -266,6 +270,15 @@ class EntryView {
     @State var totalFilmStockCount: Int64 = 34
     @State var filmThumbGen: Int64 = 0
     private var filmThumbs: HashMap<Int32, PixelMap> = HashMap<Int32, PixelMap>()
+
+    // V3.0 Clean-Room Self-Developed LumenOptics Engine Lab state
+    @State var useLumenV3: Bool = false
+    @State var lumenPresetId: String = "celadon_mist"
+    @State var lumenPresetName: String = "东方青瓷 · 烟雨"
+    @State var lumenPresets: Array<LumenPresetOption> = []
+    @State var lumenVersionText: String = ""
+    @State var lumenThumbGen: Int64 = 0
+    private var lumenThumbs: HashMap<String, PixelMap> = HashMap<String, PixelMap>()
     @State var gpuSummary: String = "正在探测 Vulkan GPU..."
     @State var buildInfoText: String = ""
     @State var librawInfoText: String = ""
@@ -308,6 +321,10 @@ class EntryView {
             try { tpm.release() } catch (_: Exception) {}
         }
         filmThumbs.clear()
+        for ((_, lpm) in lumenThumbs) {
+            try { lpm.release() } catch (_: Exception) {}
+        }
+        lumenThumbs.clear()
         scheduler.shutdown()
     }
 
@@ -615,11 +632,18 @@ class EntryView {
                         this.iconUris = darkIcons
                     }
                     // Build calibrated filmstrip canister thumbnails immediately from bundled hero photograph (DSC08599)
+                    let lPresets = LumenCatalog.loadPresets()
+                    let lVer = getLumenVersion()
+                    launch {
+                        this.lumenPresets = lPresets
+                        this.lumenVersionText = lVer
+                    }
                     match (ResourceSync.ensureFilmstripHeroPath(ctx)) {
                         case Some(heroPath) =>
                             let (heroRgba, hw, hh) = decodePathToRgba8(heroPath, UInt32(640))
                             if (heroRgba.size > 0 && hw > 0 && hh > 0) {
                                 this.rebuildFilmstripThumbsAsync(heroRgba, hw, hh, true)
+                                this.rebuildLumenThumbsAsync(heroRgba, hw, hh, lPresets)
                             }
                         case None => ()
                     }
@@ -689,6 +713,75 @@ class EntryView {
                 this.isBootstrapping = false
                 this.errorMessage = "未获取到 UIAbilityContext"
         }
+    }
+
+    private func getLumenThumbForPreset(presetId: String): Option<PixelMap> {
+        if (this.lumenThumbGen <= 0) {
+            return None
+        }
+        return this.lumenThumbs.get(presetId)
+    }
+
+    private func rebuildLumenThumbsAsync(
+        srcRgba: Array<UInt8>,
+        srcW: UInt32,
+        srcH: UInt32,
+        presets: Array<LumenPresetOption>
+    ): Unit {
+        if (srcRgba.size == 0 || srcW == 0 || srcH == 0 || presets.size == 0) {
+            return
+        }
+        spawn {
+            let nextMap = HashMap<String, PixelMap>()
+            for (preset in presets) {
+                let thumbBytes = renderLumenThumbRgba8(srcRgba, srcW, srcH, preset.id, UInt32(192), UInt32(128))
+                if (thumbBytes.size > 0) {
+                    match (MediaBridge.createDisplayPixelMap(thumbBytes, UInt32(192), UInt32(128), isDisplayP3: true)) {
+                        case Some(pm) => nextMap[preset.id] = pm
+                        case None => ()
+                    }
+                }
+            }
+            launch {
+                let oldThumbs = ArrayList<PixelMap>()
+                for ((_, pm) in this.lumenThumbs) {
+                    oldThumbs.add(pm)
+                }
+                this.lumenThumbs = nextMap
+                this.lumenThumbGen += 1
+                if (oldThumbs.size > 0) {
+                    spawn {
+                        sleep(Duration.millisecond * 200)
+                        for (pm in oldThumbs) {
+                            try { pm.release() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func setEngineMode(enableLumenV3: Bool): Unit {
+        if (this.useLumenV3 == enableLumenV3) {
+            return
+        }
+        triggerHapticTick(12)
+        this.useLumenV3 = enableLumenV3
+        if (enableLumenV3) {
+            this.showToast("已切换至自研洁净室引擎 LumenOptics V3.0 · ${this.lumenPresetName}")
+        } else {
+            this.showToast("已切换回经典 81-nm 物理胶片引擎 · ${this.filmStockName}")
+        }
+        this.triggerRender(true)
+    }
+
+    private func selectLumenPreset(preset: LumenPresetOption): Unit {
+        triggerHapticTick(10)
+        this.lumenPresetId = preset.id
+        this.lumenPresetName = preset.name
+        this.useLumenV3 = true
+        this.showToast("LumenOptics V3 · ${preset.name}")
+        this.triggerRender(true)
     }
 
     private func getFilmThumbForStock(stock: StockOption): Option<PixelMap> {
@@ -816,6 +909,10 @@ class EntryView {
             (this.localSubjectEv > 0.02 || this.localSubjectEv < -0.02) ||
             (this.brushStampCount > 0)
         this.localExpActive = active
+        if (this.useLumenV3) {
+            this.triggerRender(true)
+            return
+        }
         this.isRendering = true
         this.errorMessage = ""
         let stampsArr = this.brushStamps.toArray()
@@ -1356,7 +1453,9 @@ class EntryView {
         this.lastRenderedW = upd.frame.width
         this.lastRenderedH = upd.frame.height
         this.lastRenderedIsP3 = frameIsP3
-        let badge = if (upd.tier == "lut") {
+        let badge = if (upd.tier == "lumen_v3") {
+            "LUMEN V3 ⚡"
+        } else if (upd.tier == "lut") {
             "LUT ⚡"
         } else if (upd.frame.reprint) {
             "REPRINT ⚡"
@@ -1401,6 +1500,27 @@ class EntryView {
         // Keep active roll item in sync
         if (this.activeRollIndex >= 0 && this.activeRollIndex < this.photoRoll.size) {
             this.photoRoll[this.activeRollIndex].params = snapshot.clone()
+        }
+        if (this.useLumenV3) {
+            let stampsArr = this.brushStamps.toArray()
+            let stampCnt = UInt32(this.brushStampCount)
+            this.scheduler.scheduleLumenRender(
+                this.lumenPresetId,
+                snapshot,
+                Float32(this.localSkyEv),
+                Float32(this.localSkyHorizon),
+                Float32(this.localSubjectEv),
+                stampsArr,
+                stampCnt,
+                { upd: RenderUpdate => this.handleRenderUpdate(upd) },
+                { err: String =>
+                    launch {
+                        this.isRendering = false
+                        this.errorMessage = err
+                    }
+                }
+            )
+            return
         }
         // Coalesce rapid slider drags (65ms) while final taps/releases fire immediately (0ms).
         // Interactive edits render crisp 1120px live tier (~7x faster than 3400px desktop preview);
@@ -1622,29 +1742,30 @@ class EntryView {
                 let sandboxOut = "${ctx.filesDir}/spektralab_export_${ts}.${ext}"
                 let snapshot = this.params.clone()
                 let exifDt = this.currentExifDate
-                let filmName = this.filmStockName
+                let filmName = if (this.useLumenV3) { this.lumenPresetName } else { this.filmStockName }
+                let isLumen = this.useLumenV3
+                let lPresetId = this.lumenPresetId
                 let frameMode = this.exportGalleryFrameMode
                 let exifCaption = this.exifSummaryText
                 let outIsP3 = this.outputDisplayP3
                 let qualU8 = UInt8(Int64(this.exportQuality))
                 let framedOut = "${ctx.filesDir}/spektralab_framed_${ts}.jpg"
-                this.liveCapsule.startDeveloping("暗房全分辨率冲印", "${filmName} · 81 波长光谱显影中", 8)
+                this.liveCapsule.startDeveloping(
+                    if (isLumen) { "LumenOptics V3 全分辨率冲印" } else { "暗房全分辨率冲印" },
+                    "${filmName} · 物理光学显影中",
+                    8
+                )
 
-                this.scheduler.exportFullToSandboxAsync(
-                    snapshot,
-                    sandboxOut,
-                    exifDt,
-                    filmName,
-                    { stageStr: String, pct: Float64 =>
-                        this.liveCapsule.updateDeveloping("暗房全分辨率冲印", stageStr, Int64(pct))
-                        launch {
-                            if (this.isExporting) {
-                                this.exportStageText = stageStr
-                                this.exportProgressPct = pct
-                            }
+                let onExportProgress: (String, Float64) -> Unit = { stageStr: String, pct: Float64 =>
+                    this.liveCapsule.updateDeveloping("暗房全分辨率冲印", stageStr, Int64(pct))
+                    launch {
+                        if (this.isExporting) {
+                            this.exportStageText = stageStr
+                            this.exportProgressPct = pct
                         }
-                    },
-                    { ok: Bool, msg: String, w: UInt32, h: UInt32, ms: Float64 =>
+                    }
+                }
+                let onExportDone: (Bool, String, UInt32, UInt32, Float64) -> Unit = { ok: Bool, msg: String, w: UInt32, h: UInt32, ms: Float64 =>
                         if (!ok) {
                             this.liveCapsule.finishDeveloping("暗房冲印已终止", msg)
                             launch {
@@ -1675,6 +1796,7 @@ class EntryView {
                                 return
                             }
                             launch {
+                                this.liveCapsule.finishDeveloping("暗房画廊装裱完成", "${filmName} 已就绪")
                                 this.exportStageText = "画廊装裱完成 · 正在保存至系统相册..."
                                 this.exportProgressPct = 100.0
                                 MediaBridge.saveSandboxImageToGallery(ctx, framedOut, false, { savedOk: Bool, saveMsg: String =>
@@ -1697,7 +1819,7 @@ class EntryView {
                             this.exportStageText = "渲染完成 (${w}×${h}, ${formatFixed1(ms)}ms) · 正在保存..."
                             this.exportProgressPct = 100.0
                             if (mode == 2) {
-                                let suggestedName = "SpektraLab_${this.filmStockId}_${ts}_16bit.tiff"
+                                let suggestedName = "SpektraLab_${if (isLumen) { lPresetId } else { this.filmStockId }}_${ts}_16bit.tiff"
                                 MediaBridge.saveSandboxFileViaDocumentPicker(ctx, sandboxOut, suggestedName, { savedOk: Bool, saveMsg: String =>
                                     launch {
                                         this.isExporting = false
@@ -1725,8 +1847,16 @@ class EntryView {
                                 })
                             }
                         }
-                    }
-                )
+                }
+                if (isLumen) {
+                    this.scheduler.exportLumenFullToSandboxAsync(
+                        lPresetId, filmName, snapshot, sandboxOut, exifDt, onExportProgress, onExportDone
+                    )
+                } else {
+                    this.scheduler.exportFullToSandboxAsync(
+                        snapshot, sandboxOut, exifDt, filmName, onExportProgress, onExportDone
+                    )
+                }
             case None =>
                 this.errorMessage = "未获取到应用上下文"
         }
@@ -2663,7 +2793,7 @@ class EntryView {
                                         .fontSize(10)
                                         .fontWeight(FontWeight.Bold)
                                         .fontColor(Color(DarkroomTheme.BG_ROOT))
-                                        .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.TEXT_PRIMARY } else { DarkroomTheme.ACCENT }))
+                                        .backgroundColor(Color(if (this.showBefore) { DarkroomTheme.TEXT_PRIMARY } else if (this.useLumenV3) { DarkroomTheme.SUCCESS } else { DarkroomTheme.ACCENT }))
                                         .borderRadius(4)
                                         .padding(left: 6, right: 6, top: 2, bottom: 2)
 
@@ -2678,7 +2808,7 @@ class EntryView {
                                             .margin(left: 4)
                                     }
 
-                                    Text(" ${this.filmStockName} · ${this.renderElapsedText}")
+                                    Text(" ${if (this.useLumenV3) { this.lumenPresetName } else { this.filmStockName }} · ${this.renderElapsedText}")
                                         .fontSize(11)
                                         .fontColor(Color(DarkroomTheme.TEXT_PRIMARY))
                                         .margin(left: 4)
@@ -3045,6 +3175,159 @@ class EntryView {
     @Builder
     func buildFilmTab() {
         Column {
+            // V3.0 Engine Lab A/B Switcher: Legacy 81-nm vs Clean-Room Self-Developed LumenOptics V3
+            Row {
+                Row {
+                    Text("经典 81-nm (${this.totalFilmStockCount})")
+                        .fontSize(10)
+                        .fontWeight(if (!this.useLumenV3) { FontWeight.Bold } else { FontWeight.Normal })
+                        .fontColor(Color(if (!this.useLumenV3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_SECONDARY }))
+                }
+                .layoutWeight(1)
+                .height(28)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .backgroundColor(Color(if (!this.useLumenV3) { DarkroomTheme.ACCENT } else { 0x00000000 }))
+                .borderRadius(9)
+                .onClick({ _ => this.setEngineMode(false) })
+
+                Row {
+                    Text("自研 Lumen V3 · 洁净室 ⚡")
+                        .fontSize(10)
+                        .fontWeight(if (this.useLumenV3) { FontWeight.Bold } else { FontWeight.Normal })
+                        .fontColor(Color(if (this.useLumenV3) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.SUCCESS }))
+                }
+                .layoutWeight(1)
+                .height(28)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .backgroundColor(Color(if (this.useLumenV3) { DarkroomTheme.SUCCESS } else { 0x00000000 }))
+                .borderRadius(9)
+                .onClick({ _ => this.setEngineMode(true) })
+            }
+            .width(100.percent)
+            .padding(3)
+            .backgroundColor(Color(0xFF0E1015))
+            .borderRadius(11)
+            .borderWidth(1)
+            .borderColor(Color(if (this.useLumenV3) { DarkroomTheme.SUCCESS } else { 0xFF232732 }))
+            .margin(bottom: 10)
+
+            if (this.useLumenV3) {
+                // V3.0 Clean-Room Self-Developed Optical Preset Deck (10 Signature & Public-Data Calibrated Looks)
+                Row {
+                    Text("LumenOptics 3.0 · 100% 自主洁净室光学引擎 · 零 GPL 依赖")
+                        .fontSize(9)
+                        .fontColor(Color(DarkroomTheme.SUCCESS))
+                        .layoutWeight(1)
+                    Text("${this.lumenPresets.size} 款自研")
+                        .fontSize(9)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Color(DarkroomTheme.ACCENT))
+                }
+                .width(100.percent)
+                .margin(bottom: 8)
+
+                Scroll {
+                    Row {
+                        ForEach(this.lumenPresets, itemGenerator: { preset: LumenPresetOption, _: Int64 =>
+                            Column {
+                                // Top 35mm Sprocket Strip
+                                Row {
+                                    ForEach([0, 1, 2, 3, 4, 5], itemGenerator: { sp: Int64, _: Int64 =>
+                                        Column {}
+                                            .width(9)
+                                            .height(4)
+                                            .borderRadius(1)
+                                            .backgroundColor(Color(if (this.lumenPresetId == preset.id) { 0xFF143528 } else { 0xFF1D212B }))
+                                    }, keyGenerator: { sp: Int64, _: Int64 => "${preset.id}_lsp_${sp}" })
+                                }
+                                .width(100.percent)
+                                .height(9)
+                                .padding(left: 7, right: 7)
+                                .backgroundColor(Color(0xFF07080B))
+                                .justifyContent(FlexAlign.SpaceBetween)
+                                .alignItems(VerticalAlign.Center)
+
+                                // Real LumenOptics V3 rendered thumbnail of DSC08599
+                                Stack(alignContent: Alignment.TopEnd) {
+                                    if (let Some(lPm) <- this.getLumenThumbForPreset(preset.id)) {
+                                        Image(lPm)
+                                            .width(100.percent)
+                                            .height(62)
+                                            .objectFit(ImageFit.Cover)
+                                    } else {
+                                        Column {}
+                                            .width(100.percent)
+                                            .height(62)
+                                            .backgroundColor(Color(DarkroomTheme.BG_PANEL))
+                                    }
+                                    Row {
+                                        Column {}
+                                            .width(4)
+                                            .height(62)
+                                            .backgroundColor(Color(preset.accentColor))
+                                        Blank()
+                                        Text(if (preset.isOriginal) { "原创" } else { "标定" })
+                                            .fontSize(8)
+                                            .fontWeight(FontWeight.Bold)
+                                            .fontColor(Color(DarkroomTheme.BG_ROOT))
+                                            .padding(left: 5, right: 5, top: 1, bottom: 1)
+                                            .backgroundColor(Color(if (preset.isOriginal) { DarkroomTheme.SUCCESS } else { DarkroomTheme.ACCENT }))
+                                            .borderRadius(5)
+                                            .margin(top: 4, right: 4)
+                                    }
+                                    .width(100.percent)
+                                    .height(62)
+                                    .alignItems(VerticalAlign.Top)
+                                }
+                                .width(100.percent)
+                                .height(62)
+
+                                Column {
+                                    Text(preset.name)
+                                        .fontSize(11)
+                                        .fontWeight(FontWeight.Bold)
+                                        .fontColor(Color(if (this.lumenPresetId == preset.id) { DarkroomTheme.SUCCESS } else { DarkroomTheme.TEXT_PRIMARY }))
+                                        .maxLines(1)
+                                    Row {
+                                        Text(preset.isoLabel)
+                                            .fontSize(8)
+                                            .fontWeight(FontWeight.Bold)
+                                            .fontColor(Color(if (this.lumenPresetId == preset.id) { DarkroomTheme.BG_ROOT } else { DarkroomTheme.TEXT_PRIMARY }))
+                                            .padding(left: 4, right: 4, top: 1, bottom: 1)
+                                            .backgroundColor(Color(if (this.lumenPresetId == preset.id) { DarkroomTheme.SUCCESS } else { 0xFF232732 }))
+                                            .borderRadius(3)
+                                        Text(preset.category)
+                                            .fontSize(8)
+                                            .fontColor(Color(DarkroomTheme.TEXT_MUTED))
+                                            .margin(left: 5)
+                                            .maxLines(1)
+                                    }
+                                    .margin(top: 4)
+                                    .alignItems(VerticalAlign.Center)
+                                }
+                                .width(100.percent)
+                                .padding(left: 8, right: 7, top: 6, bottom: 6)
+                                .alignItems(HorizontalAlign.Start)
+                            }
+                            .width(146)
+                            .height(118)
+                            .margin(right: 9)
+                            .backgroundColor(Color(if (this.lumenPresetId == preset.id) { 0xFF10241C } else { 0xFF151821 }))
+                            .borderWidth(if (this.lumenPresetId == preset.id) { 1.5 } else { 1 })
+                            .borderColor(Color(if (this.lumenPresetId == preset.id) { DarkroomTheme.SUCCESS } else { 0xFF262A35 }))
+                            .borderRadius(10)
+                            .clip(true)
+                            .onClick({ _ => this.selectLumenPreset(preset) })
+                        }, keyGenerator: { preset: LumenPresetOption, _: Int64 => preset.id })
+                    }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .width(100.percent)
+                .margin(bottom: 14)
+            } else {
             // Search all 121 measured film stocks + live match counter
             Row {
                 TextInput(placeholder: "搜索 ${this.totalFilmStockCount} 款实测胶片 (Portra / Velvia / Agfa / Ilford)...", text: this.filmSearchQuery)
@@ -3232,6 +3515,7 @@ class EntryView {
             .scrollBar(BarState.Off)
             .width(100.percent)
             .margin(bottom: 14)
+            }
 
             Text("物理画幅（决定颗粒与光晕微米尺度）")
                 .fontSize(11)
