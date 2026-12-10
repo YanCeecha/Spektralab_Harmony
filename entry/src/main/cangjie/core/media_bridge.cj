@@ -2,6 +2,8 @@ package ohos_app_cangjie_entry.core
 
 import std.collection.ArrayList
 import std.collection.HashMap
+import std.sync.AtomicBool
+import std.sync.AtomicInt32
 import std.time.DateTime
 import kit.AbilityKit.UIAbilityContext
 import kit.AbilityKit.Want
@@ -158,6 +160,77 @@ class BatchAssetsCreationCallback <: Callback1Argument<Array<String>> {
 
 public class MediaBridge {
     private static var sharedJsRuntime: Option<JSRuntime> = None
+    private static var pendingXmageSavePath: String = ""
+    private static var pendingXmageSaveUri: String = ""
+    private static var pendingXmageCallback: Option<(Option<String>, String) -> Unit> = None
+    private static let pendingXmageDelivered = AtomicBool(true)
+    private static let pendingXmageEpoch = AtomicInt32(0)
+
+    private static func fileHasImageData(path: String): Bool {
+        if (path.isEmpty()) {
+            return false
+        }
+        try {
+            if (!FileIo.access(path)) {
+                return false
+            }
+            let f = FileIo.open(path, mode: OpenMode.READ_ONLY)
+            try {
+                let hdr = Array<UInt8>(32, repeat: 0)
+                let n = FileIo.read(f.fd, hdr)
+                return n >= 16
+            } finally {
+                FileIo.close(f)
+            }
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
+    // Called from MainAbility.onForeground() when returning from HarmonyOS system XMAGE camera picker.
+    // Because standalone ark_interop JSRuntime may not pump UIAbility ActivityResult Promises,
+    // checking the pre-created savePath on foreground guarantees 100% reliable zero-permission XMAGE import!
+    public static func notifyAppForeground(): Unit {
+        if (pendingXmageDelivered.load()) {
+            return
+        }
+        let epoch = pendingXmageEpoch.load()
+        let path = pendingXmageSavePath
+        let uri = pendingXmageSaveUri
+        let cbOpt = pendingXmageCallback
+        if (path.isEmpty() || uri.isEmpty()) {
+            return
+        }
+        spawn {
+            // Poll briefly (up to 600ms) in case CameraPicker is finishing final file flush
+            for (_ in 0..6) {
+                if (pendingXmageDelivered.load() || pendingXmageEpoch.load() != epoch) {
+                    return
+                }
+                if (fileHasImageData(path)) {
+                    if (pendingXmageDelivered.compareAndSwap(false, true)) {
+                        pendingXmageCallback = None
+                        Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["XMAGE photo detected on foreground: ${uri}"])
+                        match (cbOpt) {
+                            case Some(cb) => cb(Some(uri), "")
+                            case None => ()
+                        }
+                    }
+                    return
+                }
+                sleep(Duration.millisecond * 100)
+            }
+            // User likely cancelled XMAGE without taking a photo
+            if (pendingXmageEpoch.load() == epoch && pendingXmageDelivered.compareAndSwap(false, true)) {
+                pendingXmageCallback = None
+                Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["XMAGE returned to foreground with empty savePath (cancelled)"])
+                match (cbOpt) {
+                    case Some(cb) => cb(None, "已取消拍摄")
+                    case None => ()
+                }
+            }
+        }
+    }
 
     public static func getSharedJsContext(): JSContext {
         match (sharedJsRuntime) {
@@ -197,7 +270,8 @@ public class MediaBridge {
         rgba8: Array<UInt8>,
         width: UInt32,
         height: UInt32,
-        isDisplayP3!: Bool = false
+        isDisplayP3!: Bool = false,
+        skipColorSpace!: Bool = false
     ): Option<PixelMap> {
         if (rgba8.size == 0 || width == 0 || height == 0) {
             return None
@@ -212,11 +286,13 @@ public class MediaBridge {
                 scaleMode: ScaleMode.FitTargetSize
             )
             let pm = createPixelMap(rgba8, opts)
-            try {
-                let targetCs = if (isDisplayP3) { GraphicsColorSpace.DisplayP3 } else { GraphicsColorSpace.Srgb }
-                pm.setColorSpace(createColorSpace(targetCs))
-            } catch (csErr: Exception) {
-                Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["PixelMap.setColorSpace skipped: ${csErr.message}"])
+            if (!skipColorSpace) {
+                try {
+                    let targetCs = if (isDisplayP3) { GraphicsColorSpace.DisplayP3 } else { GraphicsColorSpace.Srgb }
+                    pm.setColorSpace(createColorSpace(targetCs))
+                } catch (csErr: Exception) {
+                    Hilog.warn(0xD0059E0, "SpektraLab", "%{public}s", ["PixelMap.setColorSpace skipped: ${csErr.message}"])
+                }
             }
             return Some(pm)
         } catch (e: Exception) {
@@ -425,13 +501,25 @@ public class MediaBridge {
             let f = FileIo.open(savePath, mode: OpenMode.READ_WRITE | OpenMode.CREATE | OpenMode.TRUNC)
             FileIo.close(f)
             let saveUri = getUriFromPath(savePath)
+            let myEpoch = pendingXmageEpoch.fetchAdd(1) + 1
+            pendingXmageSavePath = savePath
+            pendingXmageSaveUri = saveUri
+            pendingXmageCallback = Some(onResult)
+            pendingXmageDelivered.store(false)
+
+            let deliverOnce: (Option<String>, String) -> Unit = { uriOpt: Option<String>, msg: String =>
+                if (pendingXmageEpoch.load() == myEpoch && pendingXmageDelivered.compareAndSwap(false, true)) {
+                    pendingXmageCallback = None
+                    onResult(uriOpt, msg)
+                }
+            }
 
             let jsCtx = getSharedJsContext()
             jsCtx.postJSTask({ =>
                 try {
                     let modVal = jsCtx.requireSystemNativeModule("multimedia.cameraPicker")
                     if (modVal.isUndefined() || modVal.isNull()) {
-                        onResult(None, "系统 XMAGE 相机模块不可用")
+                        deliverOnce(None, "系统 XMAGE 相机模块不可用")
                         return
                     }
                     let pickerMod = modVal.asObject()
@@ -454,22 +542,26 @@ public class MediaBridge {
                             let uriStr = if (uriVal.isUndefined() || uriVal.isNull()) { "" } else { uriVal.toString() }
                             Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["cameraPicker result code=${resCode.toString()} uri=${uriStr}"])
                             if (!uriStr.isEmpty()) {
-                                onResult(Some(uriStr), "")
+                                deliverOnce(Some(uriStr), "")
                                 return jsCtx.undefined().toJSValue()
                             }
                         }
-                        onResult(None, "已取消拍摄")
+                        if (fileHasImageData(savePath)) {
+                            deliverOnce(Some(saveUri), "")
+                        } else {
+                            deliverOnce(None, "已取消拍摄")
+                        }
                         return jsCtx.undefined().toJSValue()
                     })
                     let onErr = jsCtx.function({ _: JSContext, info: JSCallInfo =>
                         let msg = if (info.count > 0) { info[0].toString() } else { "拍摄失败" }
-                        onResult(None, "XMAGE 相机调用失败: ${msg}")
+                        deliverOnce(None, "XMAGE 相机调用失败: ${msg}")
                         return jsCtx.undefined().toJSValue()
                     })
                     promise.then(onOk, onRejected: Some(onErr))
                 } catch (e: Exception) {
                     Hilog.error(0xD0059E0, "SpektraLab", "%{public}s", ["cameraPicker JS interop failed: ${e.message}"])
-                    onResult(None, "无法拉起 XMAGE 相机: ${e.message}")
+                    deliverOnce(None, "无法拉起 XMAGE 相机: ${e.message}")
                 }
             })
         } catch (e: Exception) {

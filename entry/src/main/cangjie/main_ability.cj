@@ -12,6 +12,7 @@ import ohos.window.SystemBarProperties
 import ohos.window.ColorSpace as WindowColorSpace
 import ohos.display.getDefaultDisplaySync
 import ohos_app_cangjie_entry.core.AppContextHolder
+import ohos_app_cangjie_entry.core.MediaBridge
 
 class MainAbility <: UIAbility {
     public init() {
@@ -53,6 +54,10 @@ class MainAbility <: UIAbility {
             Hilog.info(0xD0059E0, "SpektraLab", "%{public}s", ["Incoming photo URI from system: ${uri}"])
             AppContextHolder.deliverIncomingPhotoUri(uri)
         }
+    }
+
+    public override func onForeground(): Unit {
+        MediaBridge.notifyAppForeground()
     }
 
     public override func onBackground(): Unit {

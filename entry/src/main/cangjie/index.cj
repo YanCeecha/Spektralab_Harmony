@@ -245,6 +245,7 @@ class EntryView {
     private let aboutAnimEpoch = AtomicInt64(0)
     @State var cameraModalOpen: Bool = false
     @State var cameraPreviewPixelMap: Option<PixelMap> = Option<PixelMap>.None
+    private var prevCameraPreviewPm: Option<PixelMap> = Option<PixelMap>.None
     @State var hasCameraPreview: Bool = false
     @State var cameraStatusText: String = "正在启动纯仓颉旁轴胶片相机..."
     @State var cameraZoomRatio: Float64 = 1.0
@@ -313,7 +314,9 @@ class EntryView {
         shareBridge.disarmKnockToShare()
         rangefinderCamera.stop()
         releasePixelMap(cameraPreviewPixelMap)
+        releasePixelMap(prevCameraPreviewPm)
         cameraPreviewPixelMap = Option<PixelMap>.None
+        prevCameraPreviewPm = Option<PixelMap>.None
         AppContextHolder.setIncomingPhotoListener(Option<(String) -> Unit>.None)
         AppContextHolder.setQuickActionListener(Option<(String, String) -> Unit>.None)
         AppContextHolder.setContinuationProvider(Option<() -> ContinuationSnapshot>.None)
@@ -1239,6 +1242,7 @@ class EntryView {
         match (AppContextHolder.getContext()) {
             case Some(ctx) =>
                 this.cameraModalOpen = true
+                this.hasCameraPreview = false
                 this.cameraFrontMode = front
                 this.cameraZoomRatio = 1.0
                 this.cameraStatusText = "正在启动纯仓颉旁轴胶片取景器..."
@@ -1255,17 +1259,18 @@ class EntryView {
                                 this.releasePixelMap(Some(pm))
                                 return
                             }
-                            let oldPm = this.cameraPreviewPixelMap
+                            let toRelease = this.prevCameraPreviewPm
+                            this.prevCameraPreviewPm = this.cameraPreviewPixelMap
                             this.cameraPreviewPixelMap = Some(pm)
                             this.hasCameraPreview = true
-                            this.releasePixelMap(oldPm)
+                            this.releasePixelMap(toRelease)
                         }
                     },
                     { capturedUri: String =>
                         launch {
                             triggerHapticTick(18)
                             this.closeRangefinderCamera()
-                            this.showToast("快门已触发 · 正在送入 81 波长 Vulkan 暗房显影...")
+                            this.showToast("快门已触发 · 正在送入光学暗房显影...")
                             this.addAndOpenGalleryUri(capturedUri)
                         }
                     },
@@ -1289,6 +1294,8 @@ class EntryView {
         this.cameraShutterFlash = false
         this.rangefinderCamera.stop()
         let pmToRelease = this.cameraPreviewPixelMap
+        let prevToRelease = this.prevCameraPreviewPm
+        this.prevCameraPreviewPm = Option<PixelMap>.None
         // Defer PixelMap release slightly so ArkUI cleanly unmounts Image node first
         spawn {
             sleep(Duration.millisecond * 180)
@@ -1298,6 +1305,7 @@ class EntryView {
                 }
             }
             this.releasePixelMap(pmToRelease)
+            this.releasePixelMap(prevToRelease)
         }
     }
 
@@ -1326,7 +1334,7 @@ class EntryView {
                     match (uriOpt) {
                         case Some(uri) =>
                             launch {
-                                this.showToast("XMAGE 原画已捕获 · 送入 81 波长物理暗房显影...")
+                                this.showToast("XMAGE 原画已捕获 · 送入光学暗房显影...")
                                 this.addAndOpenGalleryUri(uri)
                             }
                         case None =>
@@ -5418,13 +5426,11 @@ class EntryView {
 
             // Live Film LUT Viewfinder Viewport with Rangefinder Framelines
             Stack(alignContent: Alignment.Center) {
-                if (this.hasCameraPreview) {
-                    if (let Some(camPm) <- this.cameraPreviewPixelMap) {
-                        Image(camPm)
-                            .width(100.percent)
-                            .height(100.percent)
-                            .objectFit(ImageFit.Cover)
-                    }
+                if (this.hasCameraPreview && this.cameraPreviewPixelMap.isSome()) {
+                    Image(this.cameraPreviewPixelMap.getOrThrow())
+                        .width(100.percent)
+                        .height(100.percent)
+                        .objectFit(ImageFit.Cover)
                 } else {
                     Column {
                         LoadingProgress()

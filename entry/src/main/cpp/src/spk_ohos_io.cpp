@@ -1981,6 +1981,11 @@ void on_cam_image_arrive(OH_ImageReceiverNative* receiver) {
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
                      "NativeCamReceiver first frame: %{public}ux%{public}u stride=%{public}d buf=%{public}zu comp=%{public}u types=%{public}zu",
                      sz.width, sz.height, row_stride, buf_size, comp, type_count);
+    } else if (frame_idx % 30 == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                     "NativeCamReceiver streaming frame #%{public}llu (seq=%{public}llu)",
+                     static_cast<unsigned long long>(frame_idx),
+                     static_cast<unsigned long long>(st.frame_seq.load()));
     }
 
     const int32_t rot = st.rotation_deg.load();

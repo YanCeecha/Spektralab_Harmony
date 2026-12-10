@@ -289,7 +289,7 @@ public class RangefinderFilmCamera {
                         } else {
                             previewBuf.slice(0, exactBytes)
                         }
-                        match (MediaBridge.createDisplayPixelMap(frameData, pw, ph, isDisplayP3: true)) {
+                        match (MediaBridge.createDisplayPixelMap(frameData, pw, ph, isDisplayP3: false, skipColorSpace: true)) {
                             case Some(pm) => onFrame(pm)
                             case None => ()
                         }
